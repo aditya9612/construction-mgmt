@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy import select, func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime
@@ -48,11 +48,11 @@ async def get_pm_notifications(
 
     notifications = result.scalars().all()
     pm_notifications = []
-    
+
     for n in notifications:
         # standard fallback if type not properly categorized
         n_type = n.type if n.type in ["Delay", "Budget", "Material", "Safety", "QC"] else "General"
-        
+
         pm_notifications.append(PMNotificationOut(
             id=n.id,
             title=n.title,
@@ -69,21 +69,39 @@ async def get_pm_notifications(
 # ===================== GET UNREAD COUNT =====================
 @router.get("/unread-count")
 async def get_unread_count(
+    request: Request,
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db_session),
 ):
+    redis = getattr(request.app.state, "redis", None)
+    cache_key = f"notifications:unread:{current_user.id}"
+    if redis:
+        try:
+            cached = await redis.get(cache_key)
+            if cached is not None:
+                return {"unread_count": int(cached)}
+        except Exception:
+            pass
+
     result = await db.scalar(
         select(func.count())
         .select_from(Notification)
         .where(Notification.user_id == current_user.id, Notification.is_read == False)
     )
+    count = int(result or 0)
+    if redis:
+        try:
+            await redis.set(cache_key, count, ex=15)
+        except Exception:
+            pass
 
-    return {"unread_count": result or 0}
+    return {"unread_count": count}
 
 
 # ===================== MARK ALL AS READ =====================
 @router.put("/read-all")
 async def mark_all_read(
+    request: Request,
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db_session),
 ):
@@ -94,6 +112,15 @@ async def mark_all_read(
     )
     await db.commit()
 
+    redis = getattr(request.app.state, "redis", None)
+    if redis:
+        try:
+            await redis.delete(f"notifications:unread:{current_user.id}")
+        except Exception:
+            pass
+
+    return {"message": "All notifications marked as read"}
+
     return {"message": "All notifications marked as read"}
 
 
@@ -101,6 +128,7 @@ async def mark_all_read(
 @router.put("/{id}/read")
 async def mark_notification_read(
     id: int,
+    request: Request,
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db_session),
 ):
@@ -117,6 +145,13 @@ async def mark_notification_read(
         obj.read_at = datetime.utcnow()
         await db.commit()
 
+        redis = getattr(request.app.state, "redis", None)
+        if redis:
+            try:
+                await redis.delete(f"notifications:unread:{current_user.id}")
+            except Exception:
+                pass
+
     return {"message": "marked as read"}
 
 
@@ -124,6 +159,7 @@ async def mark_notification_read(
 @router.delete("/{id}")
 async def delete_notification(
     id: int,
+    request: Request,
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db_session),
 ):
@@ -137,5 +173,12 @@ async def delete_notification(
 
     await db.delete(obj)
     await db.commit()
+
+    redis = getattr(request.app.state, "redis", None)
+    if redis:
+        try:
+            await redis.delete(f"notifications:unread:{current_user.id}")
+        except Exception:
+            pass
 
     return {"message": "deleted"}

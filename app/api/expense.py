@@ -31,7 +31,10 @@ from decimal import Decimal
 from fastapi.responses import StreamingResponse
 from app.models.user import User, UserRole
 from app.utils.boq_calc import recalculate_boq_actuals
-from app.core.dependencies import require_permission
+from app.core.dependencies import require_permission, get_request_redis
+from app.cache.redis import bump_cache_version
+
+DASHBOARD_VERSION_KEY = "dashboard_version"
 
 EXPENSE_READ_ROLES = [
     r.value
@@ -62,6 +65,7 @@ async def create_expense(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("expenses.create")),
     idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+    redis=Depends(get_request_redis),
 ):
     logger.info(
         f"Creating expense project_id={payload.project_id} amount={payload.amount}"
@@ -171,6 +175,12 @@ async def create_expense(
         await db.rollback()
         logger.exception("Expense creation failed")
         raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump dashboard version on expense create: {exc}")
 
     await db.refresh(obj)
 
@@ -282,6 +292,7 @@ async def update_expense(
     payload: ExpenseUpdate,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("expenses.edit")),
+    redis=Depends(get_request_redis),
 ):
     import time
     logger.info(f"Updating expense id={id}")
@@ -433,6 +444,12 @@ async def update_expense(
         logger.exception(f"Expense update failed id={id}")
         raise
 
+    if redis:
+        try:
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump dashboard version on expense update id={id}: {exc}")
+
     await db.refresh(obj)
 
     logger.info(f"Expense updated id={id}")
@@ -445,6 +462,7 @@ async def delete_expense(
     id: int,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("expenses.delete")),
+    redis=Depends(get_request_redis),
 ):
     logger.info(f"Deleting expense id={id}")
 
@@ -549,6 +567,12 @@ async def delete_expense(
         await db.rollback()
         logger.exception(f"Expense delete failed id={id}")
         raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump dashboard version on expense delete id={id}: {exc}")
 
     logger.info(f"Expense deleted id={id}")
 

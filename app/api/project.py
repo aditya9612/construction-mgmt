@@ -401,6 +401,7 @@ router = APIRouter(
 
 
 VERSION_KEY = "cache_version:projects"
+DASHBOARD_VERSION_KEY = "dashboard_version"
 
 PROJECT_WRITE_ROLES = [r.value for r in [UserRole.ADMIN, UserRole.PROJECT_MANAGER]]
 PROJECT_DELETE_ROLES = [UserRole.ADMIN.value]
@@ -1017,16 +1018,10 @@ class ProjectsService:
         )
         total = await db.scalar(count_query)
 
-        from sqlalchemy.orm import selectinload
-
         query = (
             base_query.order_by(m.Project.id.desc())
             .limit(limit)
             .offset(offset)
-            .options(
-                selectinload(m.Project.milestones).selectinload(m.Milestone.tasks),
-                selectinload(m.Project.tasks),
-            )
         )
 
         rows = (await db.execute(query)).scalars().all()
@@ -1324,7 +1319,7 @@ class ProjectsService:
     ) -> None:
         obj = await _get_scoped_project(db, project_id, current_user, for_update=True)
         project_name = obj.project_name or f"ID {project_id}"
-        
+
         # 1. Validate blocking dependencies before attempting physical deletion
         blocked_reasons = await self._check_blocking_dependencies(db, project_id=project_id)
         if blocked_reasons:
@@ -3594,6 +3589,7 @@ async def create_project(
     try:
         out = await service.create_project(db, current_user, payload=payload)
         await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     except Exception:
         logger.exception("Project creation failed")
         raise
@@ -3776,6 +3772,7 @@ async def set_project_schedule(
         current_user=current_user,
     )
     await bump_cache_version(redis, VERSION_KEY)
+    await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     return result
 
 
@@ -3849,6 +3846,7 @@ async def assign_project_member(
             db, current_user, project_id=project_id, user_id=user_id
         )
         await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     except Exception:
         logger.exception(
             f"Assign member failed user_id={user_id} project_id={project_id}"
@@ -3892,6 +3890,7 @@ async def remove_project_member(
             db, current_user, project_id=project_id, user_id=user_id
         )
         await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     except Exception:
         logger.exception(
             f"Remove member failed user_id={user_id} project_id={project_id}"
@@ -4076,6 +4075,7 @@ async def create_milestone(
             db, current_user, project_id=project_id, payload=payload
         )
         await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     except (AppError, HTTPException):
         raise
     except Exception as e:
@@ -4144,6 +4144,7 @@ async def update_milestone(
             payload=payload,
         )
         await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     except Exception:
         logger.exception(f"Milestone update failed id={milestone_id}")
         raise
@@ -4169,6 +4170,7 @@ async def delete_milestone(
             db, current_user, project_id=project_id, milestone_id=milestone_id
         )
         await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     except Exception:
         logger.exception(f"Milestone delete failed id={milestone_id}")
         raise
@@ -4243,6 +4245,7 @@ async def create_task(
             instruction_image_url=instruction_image_url,
         )
         await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
     except Exception:
         logger.exception(f"Task creation failed project_id={project_id}")
@@ -4352,6 +4355,7 @@ async def update_task(
         )
 
         await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
     except Exception:
         logger.exception(f"Task update failed id={task_id}")
@@ -4369,15 +4373,30 @@ async def update_status(
     payload: s.TaskStatusUpdate,
     current_user: User = Depends(require_permission("tasks.edit")),
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
     service: TasksService = Depends(get_tasks_service),
 ):
-    return await service.update_task_status(
-        db,
-        current_user,
-        project_id=project_id,
-        task_id=task_id,
-        status=payload.status,
-    )
+    try:
+        out = await service.update_task_status(
+            db,
+            current_user,
+            project_id=project_id,
+            task_id=task_id,
+            status=payload.status,
+        )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, VERSION_KEY)
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump task cache version: {exc}")
+
+    return out
 
 
 @tasks_router.post("/{project_id}/tasks/{task_id}/pass")
@@ -4387,15 +4406,30 @@ async def pass_task(
     payload: s.TaskPass,
     current_user: User = Depends(require_permission("tasks.edit")),
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
     service: TasksService = Depends(get_tasks_service),
 ):
-    return await service.pass_task(
-        db,
-        current_user,
-        project_id=project_id,
-        task_id=task_id,
-        new_user_id=payload.new_user_id,
-    )
+    try:
+        out = await service.pass_task(
+            db,
+            current_user,
+            project_id=project_id,
+            task_id=task_id,
+            new_user_id=payload.new_user_id,
+        )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, VERSION_KEY)
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump task cache version: {exc}")
+
+    return out
 
 
 @tasks_router.delete("/{project_id}/tasks/{task_id}")
@@ -4414,6 +4448,7 @@ async def delete_task(
             db, current_user, project_id=project_id, task_id=task_id
         )
         await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     except Exception:
         logger.exception(f"Task delete failed id={task_id}")
         raise
@@ -4442,6 +4477,7 @@ async def update_task_progress(
             db, current_user, project_id=project_id, task_id=task_id, payload=payload
         )
         await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     except Exception:
         logger.exception(f"Task progress update failed task_id={task_id}")
         raise
@@ -4737,6 +4773,7 @@ async def create_comment(
             payload=payload,
         )
         await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     except Exception:
         logger.exception(f"Comment creation failed task_id={task_id}")
         raise
@@ -4953,6 +4990,7 @@ async def create_dsr(
         )
         obj = result.scalar_one()
         await bump_cache_version(redis, "cache_version:dsr")
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     except Exception:
         await db.rollback()
         logger.exception("DSR creation failed")
@@ -5122,6 +5160,7 @@ async def update_dsr(
 
     await db.refresh(obj)
     await bump_cache_version(redis, "cache_version:dsr")
+    await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
     dsr_out = s.DSROut.model_validate(obj, from_attributes=True)
     if obj.contractor:
@@ -5258,6 +5297,7 @@ async def delete_dsr(
         await db.delete(obj)
         await db.flush()
         await bump_cache_version(redis, "cache_version:dsr")
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     except Exception:
         await db.rollback()
         logger.exception(f"DSR delete failed id={id}")
@@ -5395,6 +5435,7 @@ async def submit_dsr(
     id: int,
     current_user: User = Depends(require_permission("dsr.edit")),
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
 ):
     obj = await _get_scoped_dsr(db, id, current_user, for_update=True)
     if obj.status != "Draft":
@@ -5410,7 +5451,20 @@ async def submit_dsr(
             details={"message": f"Daily Site Report submitted for {obj.report_date}"},
         )
     )
-    await db.flush()
+    try:
+        await db.commit()
+        await db.refresh(obj)
+    except Exception:
+        await db.rollback()
+        raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, "cache_version:dsr")
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump DSR cache version: {exc}")
+
     return {"message": "DSR submitted successfully"}
 
 
@@ -5419,6 +5473,7 @@ async def approve_dsr(
     id: int,
     current_user: User = Depends(require_permission("dsr.approve")),
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
 ):
     obj = await _get_scoped_dsr(db, id, current_user, for_update=True)
     if obj.status != "Submitted":
@@ -5437,8 +5492,20 @@ async def approve_dsr(
             details={"message": f"Daily Site Report approved for {obj.report_date}"},
         )
     )
-    await db.commit()
-    await db.refresh(obj)
+    try:
+        await db.commit()
+        await db.refresh(obj)
+    except Exception:
+        await db.rollback()
+        raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, "cache_version:dsr")
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump DSR cache version: {exc}")
+
     return {"message": "DSR approved successfully"}
 
 
@@ -5447,6 +5514,7 @@ async def reject_dsr(
     id: int,
     current_user: User = Depends(require_permission("dsr.approve")),
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
 ):
     obj = await _get_scoped_dsr(db, id, current_user, for_update=True)
     if obj.status != "Submitted":
@@ -5462,8 +5530,20 @@ async def reject_dsr(
             details={"message": f"Daily Site Report rejected for {obj.report_date}"},
         )
     )
-    await db.commit()
-    await db.refresh(obj)
+    try:
+        await db.commit()
+        await db.refresh(obj)
+    except Exception:
+        await db.rollback()
+        raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, "cache_version:dsr")
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump DSR cache version: {exc}")
+
     return {"message": "DSR rejected and moved to draft"}
 
 
@@ -5610,6 +5690,7 @@ async def create_issue(
 
     logger.info(f"Issue created id={obj.id}")
     await bump_cache_version(redis, VERSION_KEY)
+    await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     return s.IssueOut.model_validate(obj)
 
 
@@ -5809,6 +5890,7 @@ async def update_issue(
     await db.refresh(obj)
     logger.info(f"Issue updated id={id}")
     await bump_cache_version(redis, VERSION_KEY)
+    await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     return s.IssueOut.model_validate(obj)
 
 
@@ -5832,6 +5914,7 @@ async def delete_issue(
 
     logger.info(f"Issue deleted id={id}")
     await bump_cache_version(redis, VERSION_KEY)
+    await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     return {"success": True, "message": "Issue deleted successfully"}
 
 
@@ -5842,7 +5925,7 @@ async def delete_issue(
 
 def _check_batch_x_wp_tenant_access(current_user: User) -> bool:
     """Check tenant access for Batch X Work Progress routes.
-    
+
     Returns True if Super Admin, False if regular tenant user.
     Raises HTTPException(403) if non-SA user has company_id is None.
     """
@@ -5861,7 +5944,7 @@ async def _get_scoped_project_for_wp(
     current_user: User,
 ) -> m.Project:
     """Retrieve project scoped to current tenant (or cross-company if SA).
-    
+
     Returns 404 if not found or belongs to another tenant.
     """
     is_sa = _check_batch_x_wp_tenant_access(current_user)
@@ -5886,7 +5969,7 @@ async def _get_scoped_work_activity(
     load_relations: bool = False,
 ) -> m.WorkActivity:
     """Retrieve work activity scoped to current tenant via Project.
-    
+
     Returns 404 if not found or belongs to another tenant.
     """
     is_sa = _check_batch_x_wp_tenant_access(current_user)
@@ -5923,7 +6006,7 @@ async def _get_scoped_daily_entry(
     for_update: bool = False,
 ) -> m.DailyProgressEntry:
     """Retrieve daily progress entry scoped to current tenant via WorkActivity -> Project.
-    
+
     Returns 404 if not found or belongs to another tenant.
     """
     is_sa = _check_batch_x_wp_tenant_access(current_user)
@@ -6095,7 +6178,7 @@ async def create_activity_log(
 
 def calculate_activity_status(activity) -> WorkActivityStatus:
     """Pure, side-effect-free status resolver for WorkActivity.
-    
+
     Evaluates business status based on completion_percentage and schedule end_date.
     If completion_percentage is NULL (unset/no progress), it is treated as no progress
     for status determination (DELAY if past deadline, else NOT_STARTED), without
@@ -8637,6 +8720,7 @@ async def create_qc(
     report_file: Optional[UploadFile] = File(None),
     current_user: User = Depends(require_permission("qc.create")),
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
 ):
     if current_user.company_id is None and not current_user.is_super_admin:
         raise HTTPException(status_code=403, detail="User without company cannot create QC records")
@@ -8654,8 +8738,19 @@ async def create_qc(
 
     obj = m.QCRecord(**payload.model_dump(), report_file_url=file_url)
     db.add(obj)
-    await db.commit()
-    await db.refresh(obj)
+    try:
+        await db.commit()
+        await db.refresh(obj)
+    except Exception:
+        await db.rollback()
+        raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump QC cache version: {exc}")
+
     return obj
 
 
@@ -8721,6 +8816,7 @@ async def update_qc(
     qc_id: int,
     data: s.QCCreate,
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
     current_user: User = Depends(require_permission("qc.edit")),
 ):
     obj = await db.get(m.QCRecord, qc_id)
@@ -8743,8 +8839,19 @@ async def update_qc(
     for k, v in data.dict().items():
         setattr(obj, k, v)
 
-    await db.commit()
-    await db.refresh(obj)
+    try:
+        await db.commit()
+        await db.refresh(obj)
+    except Exception:
+        await db.rollback()
+        raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump QC cache version: {exc}")
+
     return obj
 
 
@@ -8752,6 +8859,7 @@ async def update_qc(
 async def delete_qc(
     qc_id: int,
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
     current_user: User = Depends(require_permission("qc.delete")),
 ):
     obj = await db.get(m.QCRecord, qc_id)
@@ -8762,8 +8870,19 @@ async def delete_qc(
     except Exception:
         raise HTTPException(status_code=404, detail="QC record not found")
 
-    await db.delete(obj)
-    await db.commit()
+    try:
+        await db.delete(obj)
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump QC cache version: {exc}")
+
     return {"message": "QC deleted"}
 
 
@@ -8776,6 +8895,7 @@ safety_router = APIRouter(prefix="/safety", tags=["Safety"])
 async def create_incident(
     data: s.SafetyCreate,
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
     current_user: User = Depends(require_permission("safety.create")),
 ):
     if current_user.company_id is None and not current_user.is_super_admin:
@@ -8789,8 +8909,19 @@ async def create_incident(
     await assert_task_project(db, data.task_id, data.project_id)
     obj = m.SafetyIncident(**data.dict())
     db.add(obj)
-    await db.commit()
-    await db.refresh(obj)
+    try:
+        await db.commit()
+        await db.refresh(obj)
+    except Exception:
+        await db.rollback()
+        raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump safety cache version: {exc}")
+
     return obj
 
 
@@ -8853,6 +8984,7 @@ async def update_incident(
     id: int,
     data: s.SafetyCreate,
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
     current_user: User = Depends(require_permission("safety.edit")),
 ):
     obj = await db.get(m.SafetyIncident, id)
@@ -8875,8 +9007,19 @@ async def update_incident(
     for k, v in data.dict().items():
         setattr(obj, k, v)
 
-    await db.commit()
-    await db.refresh(obj)
+    try:
+        await db.commit()
+        await db.refresh(obj)
+    except Exception:
+        await db.rollback()
+        raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump safety cache version: {exc}")
+
     return obj
 
 
@@ -8884,6 +9027,7 @@ async def update_incident(
 async def delete_incident(
     id: int,
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
     current_user: User = Depends(require_permission("safety.delete")),
 ):
     obj = await db.get(m.SafetyIncident, id)
@@ -8894,8 +9038,19 @@ async def delete_incident(
     except Exception:
         raise HTTPException(status_code=404, detail="Safety incident not found")
 
-    await db.delete(obj)
-    await db.commit()
+    try:
+        await db.delete(obj)
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump safety cache version: {exc}")
+
     return {"message": "Incident deleted"}
 
 
@@ -10060,6 +10215,7 @@ async def update_project(
             db, current_user, project_id=project_id, payload=payload
         )
         await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     except Exception:
         logger.exception(f"Project update failed id={project_id}")
         raise
@@ -10082,6 +10238,7 @@ async def delete_project(
     try:
         await service.delete_project(db, current_user, project_id=project_id)
         await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     except Exception:
         logger.exception(f"Project delete failed id={project_id}")
         raise

@@ -9,7 +9,8 @@ from app.db.session import get_db_session
 from app.models.approval import Approval
 from app.schemas.approval import ApprovalCreate, ApprovalOut, ApprovalAction
 from app.models.user import User, UserRole
-from app.core.dependencies import require_permission
+from app.core.dependencies import require_permission, get_request_redis
+from app.cache.redis import bump_cache_version
 from app.utils.common import assert_project_access
 from app.services.notification_service import create_notification
 from app.core.enums import DocumentStatus
@@ -17,6 +18,8 @@ from app.core.enums import DocumentStatus
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/approvals", tags=["Approvals"])
+
+DASHBOARD_VERSION_KEY = "dashboard_version"
 
 
 def _check_tenant_access(current_user: User) -> bool:
@@ -180,6 +183,7 @@ async def create_approval(
     payload: ApprovalCreate,
     current_user: User = Depends(require_permission("approvals.create")),
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
 ):
     is_sa = _check_tenant_access(current_user)
 
@@ -251,6 +255,12 @@ async def create_approval(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="An unexpected error occurred while creating the approval.",
         )
+
+    if redis:
+        try:
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump dashboard version on approval create: {exc}")
 
     out = ApprovalOut.model_validate(obj)
     out.requested_by_name = current_user.full_name
@@ -441,6 +451,7 @@ async def approve(
     payload: ApprovalAction,
     current_user: User = Depends(require_permission("approvals.approve")),
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
 ):
     is_sa = _check_tenant_access(current_user)
 
@@ -535,6 +546,12 @@ async def approve(
             detail="An unexpected error occurred while processing the approval.",
         )
 
+    if redis:
+        try:
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump dashboard version on approval approve {id}: {exc}")
+
     return {"message": "Approved"}
 
 
@@ -544,6 +561,7 @@ async def reject(
     payload: ApprovalAction,
     current_user: User = Depends(require_permission("approvals.approve")),
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
 ):
     is_sa = _check_tenant_access(current_user)
 
@@ -644,5 +662,11 @@ async def reject(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="An unexpected error occurred while processing the rejection.",
         )
+
+    if redis:
+        try:
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump dashboard version on approval reject {id}: {exc}")
 
     return {"message": "Rejected"}

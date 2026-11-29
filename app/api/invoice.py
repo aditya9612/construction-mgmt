@@ -389,6 +389,8 @@ async def create_invoice_from_quotation(
 
 @router.get("", response_model=list[InvoiceOut])
 async def list_invoices(
+    limit: Optional[int] = Query(None, ge=1, le=500),
+    offset: Optional[int] = Query(None, ge=0),
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("invoices.view")),
 ):
@@ -400,6 +402,11 @@ async def list_invoices(
             Invoice.pending_amount > 0,
             Invoice.company_id == current_user.company_id,
         )
+    stmt = stmt.order_by(Invoice.id.desc())
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    if offset is not None:
+        stmt = stmt.offset(offset)
     rows = (await db.execute(stmt)).scalars().all()
     return [InvoiceOut.model_validate(r) for r in rows]
 

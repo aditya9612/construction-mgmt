@@ -33,6 +33,8 @@ async def create_alert(
 # ===================== GET USER ALERTS =====================
 @router.get("", response_model=list[s.AlertOut])
 async def get_alerts(
+    limit: int = 50,
+    offset: int = 0,
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db_session),
 ):
@@ -40,6 +42,8 @@ async def get_alerts(
         select(m.Alert)
         .where(m.Alert.user_id == current_user.id)
         .order_by(m.Alert.created_at.desc())
+        .limit(limit)
+        .offset(offset)
     )
 
     return result.scalars().all()

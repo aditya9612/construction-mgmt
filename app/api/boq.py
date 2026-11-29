@@ -83,6 +83,7 @@ router = APIRouter(
 )
 
 VERSION_KEY = "cache_version:boq"
+DASHBOARD_VERSION_KEY = "dashboard_version"
 
 
 # ------------------ HELPERS ------------------
@@ -201,14 +202,23 @@ async def create_boq(
 
         db.add(obj)
         await db.flush()
-        await bump_cache_version(redis, VERSION_KEY)
-
-        logger.info(f"BOQ created id={obj.id} project_id={payload.project_id}")
-        return BOQOut.model_validate(obj)
+        res = BOQOut.model_validate(obj)
+        await db.commit()
 
     except Exception:
+        await db.rollback()
         logger.exception("BOQ creation failed")
         raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, VERSION_KEY)
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump BOQ cache version on create: {exc}")
+
+    logger.info(f"BOQ created id={obj.id} project_id={payload.project_id}")
+    return res
 
 
 # ------------------ 2. LIST ------------------
@@ -560,14 +570,23 @@ async def update_boq(
         obj.variance_cost = variance
 
         await db.flush()
-        await bump_cache_version(redis, VERSION_KEY)
-
-        logger.info(f"BOQ updated id={boq_id}")
-        return BOQOut.model_validate(obj)
+        res = BOQOut.model_validate(obj)
+        await db.commit()
 
     except Exception:
+        await db.rollback()
         logger.exception(f"BOQ update failed id={boq_id}")
         raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, VERSION_KEY)
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump BOQ cache version on update: {exc}")
+
+    logger.info(f"BOQ updated id={boq_id}")
+    return res
 
 
 # ------------------ 7. DELETE ------------------
@@ -595,11 +614,24 @@ async def delete_boq(
         )
 
     obj.status = "Deleted"
-    await db.flush()
-    await bump_cache_version(redis, VERSION_KEY)
+    try:
+        await db.flush()
+        res = {"message": "BOQ deleted successfully", "boq_id": boq_id}
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        logger.exception(f"BOQ delete failed id={boq_id}")
+        raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, VERSION_KEY)
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump BOQ cache version on delete: {exc}")
 
     logger.info(f"BOQ soft-deleted id={boq_id}")
-    return {"message": "BOQ deleted successfully", "boq_id": boq_id}
+    return res
 
 
 # ------------------ 8. ACTUALS ------------------
@@ -896,10 +928,22 @@ async def add_item(
     )
 
     db.add(obj)
-    await db.flush()
-    await bump_cache_version(redis, VERSION_KEY)
+    try:
+        await db.flush()
+        res = BOQOut.model_validate(obj)
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
 
-    return BOQOut.model_validate(obj)
+    if redis:
+        try:
+            await bump_cache_version(redis, VERSION_KEY)
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump BOQ cache version on add item: {exc}")
+
+    return res
 
 
 # ------------------ 16. GET ITEMS ------------------
@@ -995,10 +1039,22 @@ async def update_item(
     obj.total_cost = total
     obj.variance_cost = variance
 
-    await db.flush()
-    await bump_cache_version(redis, VERSION_KEY)
+    try:
+        await db.flush()
+        res = BOQOut.model_validate(obj)
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
 
-    return BOQOut.model_validate(obj)
+    if redis:
+        try:
+            await bump_cache_version(redis, VERSION_KEY)
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump BOQ cache version on update item: {exc}")
+
+    return res
 
 
 # ------------------ 18. BULK ADD ITEMS ------------------
@@ -1082,21 +1138,27 @@ async def bulk_add_items(
             created_items.append(obj)
 
         await db.flush()
+        res = {
+            "message": f"{len(created_items)} items created",
+            "items": [
+                BOQOut.model_validate(item)
+                for item in created_items
+            ],
+        }
         await db.commit()
 
     except Exception:
         await db.rollback()
         raise
 
-    await bump_cache_version(redis, VERSION_KEY)
+    if redis:
+        try:
+            await bump_cache_version(redis, VERSION_KEY)
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump BOQ cache version on bulk add items: {exc}")
 
-    return {
-        "message": f"{len(created_items)} items created",
-        "items": [
-            BOQOut.model_validate(item)
-            for item in created_items
-        ],
-    }
+    return res
 
 
 # ------------------ 19. DELETE ITEM ------------------
@@ -1123,10 +1185,22 @@ async def delete_item(
         )
 
     obj.status = "Deleted"
-    await db.flush()
-    await bump_cache_version(redis, VERSION_KEY)
+    try:
+        await db.flush()
+        res = {"message": "BOQ deleted successfully", "item_id": item_id}
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
 
-    return {"message": "BOQ deleted successfully", "item_id": item_id}
+    if redis:
+        try:
+            await bump_cache_version(redis, VERSION_KEY)
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump BOQ cache version on delete item: {exc}")
+
+    return res
 
 
 # ------------------ 20. CREATE VERSION ------------------
@@ -1213,14 +1287,26 @@ async def create_version(
                 activity_type_id=r.activity_type_id,
             )
         )
-    await db.flush()
-    await bump_cache_version(redis, VERSION_KEY)
+    try:
+        await db.flush()
+        res = {
+            "message": "Version created successfully",
+            "version": new_version,
+            "boq_group_id": base.boq_group_id,
+        }
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
 
-    return {
-        "message": "Version created successfully",
-        "version": new_version,
-        "boq_group_id": base.boq_group_id,
-    }
+    if redis:
+        try:
+            await bump_cache_version(redis, VERSION_KEY)
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump BOQ cache version on create version: {exc}")
+
+    return res
 
 
 # ------------------ 21. EXPORT JSON ------------------
@@ -1444,6 +1530,7 @@ async def generate_tasks_from_boq(
     milestone_id: Optional[int] = None,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("tasks.create")),
+    redis=Depends(get_request_redis),
 ):
     boq, _ = await _get_boq_or_404(db, boq_id=boq_id, current_user=current_user)
 
@@ -1489,14 +1576,27 @@ async def generate_tasks_from_boq(
     )
 
     db.add(task)
-    await db.flush()
-    await db.refresh(task)
+    try:
+        await db.flush()
+        await db.refresh(task)
+        res = {
+            "message": "Task created from BOQ",
+            "task_id": task.id,
+            "milestone_id": milestone_id,
+        }
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
 
-    return {
-        "message": "Task created from BOQ",
-        "task_id": task.id,
-        "milestone_id": milestone_id,
-    }
+    if redis:
+        try:
+            await bump_cache_version(redis, VERSION_KEY)
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump BOQ cache version on generate tasks: {exc}")
+
+    return res
 
 
 # ==============================================================================

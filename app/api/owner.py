@@ -14,7 +14,7 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet
 
-from app.core.dependencies import require_permission
+from app.core.dependencies import require_permission, get_request_redis
 from app.core.enums import OwnerTransactionType, ProjectStatus
 from app.core.logger import logger
 from app.db.session import get_db_session
@@ -69,6 +69,7 @@ async def create_owner(
     payload: OwnerCreate,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("owners.create")),
+    redis=Depends(get_request_redis),
 ):
     logger.info(f"Creating owner name={payload.owner_name}")
 
@@ -97,6 +98,12 @@ async def create_owner(
             await db.commit()
             await db.refresh(obj)
 
+            if redis and current_user.company_id:
+                try:
+                    await redis.delete(f"owner_portfolio:{current_user.company_id}")
+                except Exception:
+                    pass
+
             logger.info(f"Owner created id={obj.id}")
             return OwnerOut.model_validate(obj)
 
@@ -120,6 +127,8 @@ async def create_owner(
 @router.get("", response_model=list[OwnerOut])
 async def list_owners(
     search: Optional[str] = Query(None),
+    limit: Optional[int] = Query(None, ge=1, le=500),
+    offset: Optional[int] = Query(None, ge=0),
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("owners.view")),
 ):
@@ -134,6 +143,12 @@ async def list_owners(
     if search:
         query = query.where(Owner.owner_name.ilike(f"%{search}%"))
 
+    query = query.order_by(Owner.id.desc())
+    if limit is not None:
+        query = query.limit(limit)
+    if offset is not None:
+        query = query.offset(offset)
+
     result = await db.execute(query)
     owners = result.scalars().all()
 
@@ -144,6 +159,7 @@ async def list_owners(
 async def get_client_portfolio(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("owners.view")),
+    redis=Depends(get_request_redis),
 ):
     """
     Returns an aggregated view of clients (owners) with their project counts,
@@ -152,6 +168,15 @@ async def get_client_portfolio(
     logger.info("Fetching client portfolio summary")
 
     is_sa = getattr(current_user, "is_super_admin", False) is True
+
+    cache_key = f"owner_portfolio:{current_user.company_id}"
+    if redis:
+        try:
+            cached = await redis.get(cache_key)
+            if cached:
+                return ClientPortfolioResponse.model_validate_json(cached)
+        except Exception:
+            pass
 
     # 1. Fetch all owners
     owners_query = select(Owner)
@@ -186,8 +211,8 @@ async def get_client_portfolio(
     # Batched Project Stats
     proj_stats_res = await db.execute(
         select(
-            Project.owner_id, 
-            func.count(Project.id), 
+            Project.owner_id,
+            func.count(Project.id),
             func.max(Project.project_name),
             func.sum(case((and_(Project.status == ProjectStatus.ONGOING.value, Project.end_date < date.today()), 1), else_=0)),
             func.sum(case((Project.status == "Completed", 1), else_=0))
@@ -222,7 +247,7 @@ async def get_client_portfolio(
         total_projects, latest_project, delayed_count, completed_count = proj_stats.get(owner.id, (0, None, 0, 0))
         pending_val, received_val = fin_stats.get(owner.id, (Decimal(0), Decimal(0)))
         overdue_count = overdue_stats.get(owner.id, 0)
-        
+
         total_outstanding += pending_val
 
         score = 100
@@ -234,7 +259,7 @@ async def get_client_portfolio(
             score -= 10
         if not total_projects:
             score = 0
-            
+
         score = max(0, min(score, 100))
 
         portfolio_items.append(
@@ -264,7 +289,14 @@ async def get_client_portfolio(
         average_satisfaction_score=round(avg_satisfaction, 2),
     )
 
-    return ClientPortfolioResponse(summary=summary, items=portfolio_items)
+    res = ClientPortfolioResponse(summary=summary, items=portfolio_items)
+    if redis:
+        try:
+            await redis.set(cache_key, res.model_dump_json(), ex=120)
+        except Exception:
+            pass
+
+    return res
 
 
 # =========================
@@ -396,6 +428,7 @@ async def update_owner(
     payload: OwnerUpdate,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("owners.edit")),
+    redis=Depends(get_request_redis),
 ):
     logger.info(f"Updating owner id={owner_id}")
 
@@ -410,6 +443,12 @@ async def update_owner(
         await db.flush()
         await db.commit()
         await db.refresh(obj)
+
+        if redis and current_user.company_id:
+            try:
+                await redis.delete(f"owner_portfolio:{current_user.company_id}")
+            except Exception:
+                pass
     except IntegrityError:
         await db.rollback()
         logger.warning(f"Owner update failed duplicate mobile id={owner_id}")
@@ -431,6 +470,7 @@ async def delete_owner(
     owner_id: int,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("owners.delete")),
+    redis=Depends(get_request_redis),
 ):
     logger.info(f"Deleting owner id={owner_id}")
 
@@ -468,6 +508,12 @@ async def delete_owner(
         await db.delete(obj)
         await db.flush()
         await db.commit()
+
+        if redis and current_user.company_id:
+            try:
+                await redis.delete(f"owner_portfolio:{current_user.company_id}")
+            except Exception:
+                pass
     except IntegrityError:
         await db.rollback()
         logger.warning(f"Owner delete failed due to IntegrityError id={owner_id}")

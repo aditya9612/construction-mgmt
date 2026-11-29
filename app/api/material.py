@@ -185,6 +185,7 @@ MATERIAL_WRITE_ROLES = [
 
 router = APIRouter(prefix="/materials", tags=["materials"])
 VERSION_KEY = "cache_version:materials"
+DASHBOARD_VERSION_KEY = "dashboard_version"
 
 
 def safe_delete(file_path: str):
@@ -1684,6 +1685,7 @@ async def create_po(
     payload: PurchaseOrderCreate,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("purchase_orders.create")),
+    redis=Depends(get_request_redis),
 ):
 
     try:
@@ -1756,6 +1758,9 @@ async def create_po(
     )
     await db.commit()
     await db.refresh(po)
+    if redis:
+        await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
     return build_po_response(po)
 
@@ -1845,6 +1850,7 @@ async def update_po(
     payload: PurchaseOrderCreate,
     current_user: User = Depends(require_permission("purchase_orders.edit")),
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
 ):
     _po = await db.get(PurchaseOrder, id)
     if not _po or _po.is_deleted:
@@ -1893,6 +1899,9 @@ async def update_po(
 
     await db.commit()
     await db.refresh(obj)
+    if redis:
+        await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
     return build_po_response(obj)
 
@@ -1910,6 +1919,7 @@ async def delete_po(
     id: int,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("purchase_orders.delete")),
+    redis=Depends(get_request_redis),
 ):
 
     _po = await db.get(PurchaseOrder, id)
@@ -1940,6 +1950,9 @@ async def delete_po(
     obj.is_deleted = True
 
     await db.commit()
+    if redis:
+        await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
     return MessageResponse(
         success=True,
@@ -2201,6 +2214,8 @@ async def create_transfer(
             redis,
             VERSION_KEY,
         )
+        if redis:
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
         return build_transfer_response(
             transfer,
@@ -2746,6 +2761,8 @@ async def update_transfer_status(
             redis,
             VERSION_KEY,
         )
+        if redis:
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
         return build_transfer_response(
             obj,
@@ -3095,6 +3112,8 @@ async def usage(
         raise
 
     await bump_cache_version(redis, VERSION_KEY)
+    if redis:
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
     supplier = obj.supplier
     master = obj.material_master
@@ -3362,6 +3381,8 @@ async def reverse_usage(
         raise
 
     await bump_cache_version(redis, VERSION_KEY)
+    if redis:
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
     return MessageResponse(message="Material usage reversed successfully")
 
@@ -3661,6 +3682,8 @@ async def purchase(
         redis,
         VERSION_KEY,
     )
+    if redis:
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
     supplier = obj.supplier
     unit = obj.unit
@@ -4091,6 +4114,8 @@ async def adjust_inventory(
         redis,
         VERSION_KEY,
     )
+    if redis:
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
     return InventoryAdjustResponse(
         material_id=material.id,
@@ -5799,6 +5824,8 @@ async def create_material(
         redis,
         VERSION_KEY,
     )
+    if redis:
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
     # ================= RESPONSE =================
 
@@ -6304,6 +6331,8 @@ async def update_material(
         redis,
         VERSION_KEY,
     )
+    if redis:
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
     total_amount, payment_given, payment_pending, extra_paid = calculate_fields(obj)
 
@@ -6409,6 +6438,8 @@ async def delete_material(
         redis,
         VERSION_KEY,
     )
+    if redis:
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
     return MessageResponse(
         success=True,

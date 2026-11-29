@@ -51,6 +51,7 @@ MAX_ROWS = 500
 TOKEN_TTL_SECONDS = 900  # 15 minutes
 TOKEN_KEY_PREFIX = "bulk_upload:materials:"
 VERSION_KEY = "cache_version:materials"
+DASHBOARD_VERSION_KEY = "dashboard_version"
 
 # Thread-safe in-memory fallback for test and standalone environments
 _in_memory_token_store: Dict[str, Dict[str, Any]] = {}
@@ -1243,13 +1244,6 @@ async def execute_bulk_material_commit(
         # Commit entire transaction atomically
         await db.commit()
 
-        # Invalidate Redis material cache version
-        if redis:
-            try:
-                await bump_cache_version(redis, VERSION_KEY)
-            except Exception as e:
-                logger.warning(f"Failed to bump material cache version: {e}")
-
     except Exception as e:
         await db.rollback()
         logger.exception(f"Bulk material import failed and rolled back: {e}")
@@ -1259,6 +1253,14 @@ async def execute_bulk_material_commit(
             status_code=400,
             detail=f"Database transaction failed during bulk material import: {str(e)}",
         )
+
+    # Invalidate Redis material & dashboard cache versions after successful commit
+    if redis:
+        try:
+            await bump_cache_version(redis, VERSION_KEY)
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as e:
+            logger.warning(f"Failed to bump material / dashboard cache version: {e}")
 
     return BulkMaterialCommitResponse(
         imported_count=len(imported_materials),

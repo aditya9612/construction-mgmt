@@ -1,12 +1,12 @@
 import os
-from fastapi import APIRouter, Depends, File, Form , HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form , HTTPException, UploadFile, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import get_db_session
 from app.models.settings import CompanySettings, UserSettings
 from app.schemas.settings import CompanySettingsOut, CompanySettingsUpdate, UserSettingsUpdate, UserSettingsOut
 from app.models.user import User, ActivityLog, UserRole
-from app.core.dependencies import get_current_active_user, require_permission
+from app.core.dependencies import get_current_active_user, require_permission, get_request_redis
 from app.schemas.user import UserOut
 from datetime import date
 from typing import Optional
@@ -208,7 +208,7 @@ async def update_profile(
     # =========================================
     # AUDIT LOGGING
     # =========================================
-    
+
     change_group_id = str(uuid4())
     await log_user_changes(db, current_user, data_for_audit, current_user.id, change_group_id)
 
@@ -216,7 +216,7 @@ async def update_profile(
         if hasattr(current_user, k) and getattr(current_user, k) != v:
             setattr(current_user, k, v)
             updated_fields.append(k)
-            
+
     if (remove_profile_image or profile_image is not None) and old_image_path:
         # Remove old image if it exists
         if os.path.exists(old_image_path):
@@ -367,14 +367,26 @@ os.makedirs(
     response_model=CompanySettingsOut
 )
 async def get_company_settings(
+    response: Response,
     current_user: User = Depends(require_permission("settings.view")),
-    db: AsyncSession = Depends(get_db_session)
+    db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
 ):
     if not current_user.company_id:
         raise HTTPException(
             status_code=403,
             detail="Super Admin cannot access tenant company settings."
         )
+
+    cache_key = f"company_settings:{current_user.company_id}"
+    if redis:
+        try:
+            cached = await redis.get(cache_key)
+            if cached:
+                response.headers["Cache-Control"] = "no-store"
+                return CompanySettingsOut.model_validate_json(cached)
+        except Exception:
+            pass
 
     settings = await db.scalar(
         select(CompanySettings).where(CompanySettings.company_id == current_user.company_id)
@@ -386,7 +398,15 @@ async def get_company_settings(
         await db.commit()
         await db.refresh(settings)
 
-    return settings
+    out = CompanySettingsOut.model_validate(settings)
+    if redis:
+        try:
+            await redis.set(cache_key, out.model_dump_json(), ex=300)
+        except Exception:
+            pass
+
+    response.headers["Cache-Control"] = "no-store"
+    return out
 
 
 # =========================================================
@@ -400,7 +420,8 @@ async def get_company_settings(
 async def update_company_settings(
     payload: CompanySettingsUpdate,
     current_user: User = Depends(require_permission("settings.edit")),
-    db: AsyncSession = Depends(get_db_session)
+    db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
 ):
     if not current_user.company_id:
         raise HTTPException(
@@ -447,6 +468,12 @@ async def update_company_settings(
     await db.commit()
     await db.refresh(settings)
 
+    if redis:
+        try:
+            await redis.delete(f"company_settings:{current_user.company_id}")
+        except Exception:
+            pass
+
     return settings
 
 
@@ -458,7 +485,8 @@ async def update_company_settings(
 async def upload_logo(
     file: UploadFile = File(...),
     current_user: User = Depends(require_permission("settings.upload")),
-    db: AsyncSession = Depends(get_db_session)
+    db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
 ):
     if not current_user.company_id:
         raise HTTPException(
@@ -484,6 +512,12 @@ async def upload_logo(
 
     await db.commit()
 
+    if redis:
+        try:
+            await redis.delete(f"company_settings:{current_user.company_id}")
+        except Exception:
+            pass
+
     return {
         "message": "Logo uploaded successfully",
         "file_path": file_path
@@ -498,7 +532,8 @@ async def upload_logo(
 async def upload_signature(
     file: UploadFile = File(...),
     current_user: User = Depends(require_permission("settings.upload")),
-    db: AsyncSession = Depends(get_db_session)
+    db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
 ):
     if not current_user.company_id:
         raise HTTPException(
@@ -524,7 +559,13 @@ async def upload_signature(
 
     await db.commit()
 
+    if redis:
+        try:
+            await redis.delete(f"company_settings:{current_user.company_id}")
+        except Exception:
+            pass
+
     return {
         "message": "Signature uploaded successfully",
         "file_path": file_path
-    }
+    }

@@ -444,7 +444,7 @@ async def upload_chat_file(
         def _save_video():
             with open(save_path, "wb") as f:
                 f.write(content)
-                
+
         await run_in_threadpool(_save_video)
 
         file_url = f"/uploads/chats/videos/{year}/{month}/{filename}"
@@ -464,7 +464,7 @@ async def upload_chat_file(
         def _save_doc():
             with open(save_path, "wb") as f:
                 f.write(content)
-                
+
         await run_in_threadpool(_save_doc)
 
         file_url = f"/uploads/chats/files/{year}/{month}/{filename}"
@@ -1207,6 +1207,14 @@ async def get_enhanced_chat_list(
     db: AsyncSession = Depends(get_db_session),
 ):
 
+    active_chats_subquery = (
+        select(ChatMember.chat_id)
+        .where(
+            ChatMember.user_id == current_user.id,
+            ChatMember.is_deleted == False,
+        )
+    )
+
     unread_subquery = (
         select(
             ChatMessage.chat_id.label("chat_id"),
@@ -1218,6 +1226,7 @@ async def get_enhanced_chat_list(
             & (MessageRead.user_id == current_user.id),
         )
         .where(
+            ChatMessage.chat_id.in_(active_chats_subquery),
             ChatMessage.sender_id != current_user.id,
             ChatMessage.is_deleted == False,
             MessageRead.id.is_(None),
@@ -1864,20 +1873,41 @@ async def typing_users(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ):
-    await validate_membership(chat_id, current_user.id, db)
-
     redis = getattr(request.app.state, "redis", None)
+    cached_members = None
+
+    if redis:
+        try:
+            cached_raw = await redis.get(f"chat:{chat_id}:members")
+            if cached_raw:
+                cached_members = json.loads(cached_raw)
+        except Exception:
+            cached_members = None
+
+    if cached_members is not None:
+        member_ids = {m[0] for m in cached_members}
+        if current_user.id not in member_ids:
+            raise HTTPException(403, "Not a member of this chat")
+        rows = cached_members
+    else:
+        await validate_membership(chat_id, current_user.id, db)
+
+        result = await db.execute(
+            select(ChatMember.user_id, User.full_name)
+            .join(User, ChatMember.user_id == User.id)
+            .where(ChatMember.chat_id == chat_id, ChatMember.is_deleted == False)
+        )
+        db_rows = result.all()
+        rows = [[uid, name or "Unknown User"] for uid, name in db_rows]
+
+        if redis:
+            try:
+                await redis.set(f"chat:{chat_id}:members", json.dumps(rows), ex=60)
+            except Exception:
+                pass
 
     if not redis:
         return {"users": []}
-
-    result = await db.execute(
-        select(ChatMember.user_id, User.full_name)
-        .join(User, ChatMember.user_id == User.id)
-        .where(ChatMember.chat_id == chat_id)
-    )
-
-    rows = result.all()
 
     users = []
 
@@ -2279,12 +2309,22 @@ async def user_status(user_id: int, request: Request):
     if not redis:
         return {"online": False, "last_seen": None}
 
-    online = await redis.get(f"user:{user_id}:online")
-    last_seen = await redis.get(f"user:{user_id}:last_seen")
+    try:
+        online, last_seen = await redis.mget(
+            f"user:{user_id}:online",
+            f"user:{user_id}:last_seen",
+        )
+    except Exception:
+        online = await redis.get(f"user:{user_id}:online")
+        last_seen = await redis.get(f"user:{user_id}:last_seen")
 
     return {
         "online": bool(online),
-        "last_seen": last_seen.decode() if last_seen else None,
+        "last_seen": (
+            last_seen.decode()
+            if isinstance(last_seen, (bytes, bytearray))
+            else (str(last_seen) if last_seen else None)
+        ),
     }
 
 

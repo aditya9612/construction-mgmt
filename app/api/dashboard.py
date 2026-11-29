@@ -233,7 +233,12 @@ async def get_waterfall_budget_dict(
     return result
 
 
-async def cache_get_set(redis, key, version, func):
+async def cache_get_set(redis, key, version, func, version_key: str = None):
+    # If invalidation failure fallback is active for this version key or version is None, bypass potentially stale cache
+    if (version_key and r.is_invalidation_failed(version_key, max_age_seconds=getattr(settings, "REDIS_CACHE_TTL_SECONDS", 300))) or version is None:
+        logger.info(f"Bypassing cache for key={key} due to active invalidation failure fallback.")
+        return await func()
+
     cache_key = f"{key}:{version}"
     cached = await r.cache_get_json(redis, cache_key)
     if cached is not None:
@@ -1510,7 +1515,7 @@ async def pm_command_center(
 
     version = await r.get_cache_version(redis, VERSION_KEY)
     return await cache_get_set(
-        redis, f"pm_command_center:{current_user.company_id}:{current_user.id}", version, logic
+        redis, f"pm_command_center:{current_user.company_id}:{current_user.id}", version, logic, version_key=VERSION_KEY
     )
 
 
@@ -1518,140 +1523,147 @@ async def pm_command_center(
 async def pm_summary(
     current_user: User = Depends(require_permission("dashboard.view")),
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(d.get_request_redis),
 ):
-    project_ids = await get_user_project_ids(db, current_user)
-    if not project_ids:
+    async def logic():
+        project_ids = await get_user_project_ids(db, current_user)
+        if not project_ids:
+            return PMSummaryOut(
+                total_projects=0,
+                active_projects=0,
+                completed_projects=0,
+                delayed_projects=0,
+                pending_approvals=0,
+                open_issues=0,
+                budget_utilized_percent=0.0,
+                todays_activities=0,
+            ).dict()
+
+        # Project Counts
+        projects = await db.scalars(
+            select(m.Project.status).where(m.Project.id.in_(project_ids))
+        )
+        p_statuses = list(projects)
+
+        total = len(p_statuses)
+        active = sum(1 for s in p_statuses if s == ProjectStatus.ONGOING.value)
+        completed = sum(1 for s in p_statuses if s == ProjectStatus.COMPLETED.value)
+        delayed = sum(
+            1 for s in p_statuses if s in ("DELAYED", ProjectStatus.ON_HOLD.value)
+        )
+
+        # Approvals
+        all_pending_approvals = (
+            (await db.execute(select(Approval).where(Approval.status == "Pending")))
+            .scalars()
+            .all()
+        )
+
+        expense_ids = [
+            a.entity_id for a in all_pending_approvals if a.entity_type == "expense"
+        ]
+        material_ids = [
+            a.entity_id for a in all_pending_approvals if a.entity_type == "material"
+        ]
+        bill_ids = [a.entity_id for a in all_pending_approvals if a.entity_type == "bill"]
+        drawing_ids = list({
+            a.entity_id for a in all_pending_approvals if a.entity_type == "drawing"
+        })
+
+        pending_approvals = 0
+        if expense_ids:
+            pending_approvals += (
+                await db.scalar(
+                    select(func.count(Expense.id)).where(
+                        Expense.id.in_(expense_ids), Expense.project_id.in_(project_ids)
+                    )
+                )
+            ) or 0
+        if material_ids:
+            pending_approvals += (
+                await db.scalar(
+                    select(func.count(Material.id)).where(
+                        Material.id.in_(material_ids), Material.project_id.in_(project_ids)
+                    )
+                )
+            ) or 0
+        if bill_ids:
+            pending_approvals += (
+                await db.scalar(
+                    select(func.count(VendorBill.id)).where(
+                        VendorBill.id.in_(bill_ids), VendorBill.project_id.in_(project_ids)
+                    )
+                )
+            ) or 0
+        if drawing_ids:
+            pending_approvals += (
+                await db.scalar(
+                    select(func.count(func.distinct(m.DrawingDocument.id))).where(
+                        m.DrawingDocument.id.in_(drawing_ids),
+                        m.DrawingDocument.project_id.in_(project_ids),
+                        m.DrawingDocument.is_folder.is_(False),
+                        m.DrawingDocument.approval_status.in_([
+                            DocumentStatus.PENDING,
+                            DocumentStatus.UNDER_REVIEW,
+                        ]),
+                    )
+                )
+            ) or 0
+
+        # Issues
+        open_issues = await db.scalar(
+            select(func.count(Issue.id)).where(
+                Issue.project_id.in_(project_ids), Issue.status == IssueStatus.OPEN.value
+            )
+        )
+
+        # Budget Utilized
+        total_budget = (
+            await db.scalar(
+                select(func.sum(BOQ.total_cost)).where(
+                    BOQ.project_id.in_(project_ids), BOQ.is_latest == True
+                )
+            )
+            or 0
+        )
+        total_expense = (
+            await db.scalar(
+                select(func.sum(Expense.amount)).where(Expense.project_id.in_(project_ids))
+            )
+            or 0
+        )
+
+        budget_utilized_percent = 0.0
+        if total_budget > 0:
+            budget_utilized_percent = float(total_expense / total_budget) * 100.0
+
+        # Today's Activities
+        today_dt = get_naive_local_now().replace(hour=0, minute=0, second=0, microsecond=0)
+        todays_activities = (
+            await db.scalar(
+                select(func.count(ActivityLog.id)).where(
+                    ActivityLog.created_at >= today_dt,
+                    ActivityLog.entity == "project",
+                    ActivityLog.entity_id.in_(project_ids),
+                )
+            )
+            or 0
+        )
+
         return PMSummaryOut(
-            total_projects=0,
-            active_projects=0,
-            completed_projects=0,
-            delayed_projects=0,
-            pending_approvals=0,
-            open_issues=0,
-            budget_utilized_percent=0.0,
-            todays_activities=0,
-        )
+            total_projects=total,
+            active_projects=active,
+            completed_projects=completed,
+            delayed_projects=delayed,
+            pending_approvals=pending_approvals or 0,
+            open_issues=open_issues or 0,
+            budget_utilized_percent=round(budget_utilized_percent, 2),
+            todays_activities=todays_activities,
+        ).dict()
 
-    # Project Counts
-    projects = await db.scalars(
-        select(m.Project.status).where(m.Project.id.in_(project_ids))
-    )
-    p_statuses = list(projects)
-
-    total = len(p_statuses)
-    active = sum(1 for s in p_statuses if s == ProjectStatus.ONGOING.value)
-    completed = sum(1 for s in p_statuses if s == ProjectStatus.COMPLETED.value)
-    delayed = sum(
-        1 for s in p_statuses if s in ("DELAYED", ProjectStatus.ON_HOLD.value)
-    )
-
-    # Approvals
-    all_pending_approvals = (
-        (await db.execute(select(Approval).where(Approval.status == "Pending")))
-        .scalars()
-        .all()
-    )
-
-    expense_ids = [
-        a.entity_id for a in all_pending_approvals if a.entity_type == "expense"
-    ]
-    material_ids = [
-        a.entity_id for a in all_pending_approvals if a.entity_type == "material"
-    ]
-    bill_ids = [a.entity_id for a in all_pending_approvals if a.entity_type == "bill"]
-    drawing_ids = list({
-        a.entity_id for a in all_pending_approvals if a.entity_type == "drawing"
-    })
-
-    pending_approvals = 0
-    if expense_ids:
-        pending_approvals += (
-            await db.scalar(
-                select(func.count(Expense.id)).where(
-                    Expense.id.in_(expense_ids), Expense.project_id.in_(project_ids)
-                )
-            )
-        ) or 0
-    if material_ids:
-        pending_approvals += (
-            await db.scalar(
-                select(func.count(Material.id)).where(
-                    Material.id.in_(material_ids), Material.project_id.in_(project_ids)
-                )
-            )
-        ) or 0
-    if bill_ids:
-        pending_approvals += (
-            await db.scalar(
-                select(func.count(VendorBill.id)).where(
-                    VendorBill.id.in_(bill_ids), VendorBill.project_id.in_(project_ids)
-                )
-            )
-        ) or 0
-    if drawing_ids:
-        pending_approvals += (
-            await db.scalar(
-                select(func.count(func.distinct(m.DrawingDocument.id))).where(
-                    m.DrawingDocument.id.in_(drawing_ids),
-                    m.DrawingDocument.project_id.in_(project_ids),
-                    m.DrawingDocument.is_folder.is_(False),
-                    m.DrawingDocument.approval_status.in_([
-                        DocumentStatus.PENDING,
-                        DocumentStatus.UNDER_REVIEW,
-                    ]),
-                )
-            )
-        ) or 0
-
-    # Issues
-    open_issues = await db.scalar(
-        select(func.count(Issue.id)).where(
-            Issue.project_id.in_(project_ids), Issue.status == IssueStatus.OPEN.value
-        )
-    )
-
-    # Budget Utilized
-    total_budget = (
-        await db.scalar(
-            select(func.sum(BOQ.total_cost)).where(
-                BOQ.project_id.in_(project_ids), BOQ.is_latest == True
-            )
-        )
-        or 0
-    )
-    total_expense = (
-        await db.scalar(
-            select(func.sum(Expense.amount)).where(Expense.project_id.in_(project_ids))
-        )
-        or 0
-    )
-
-    budget_utilized_percent = 0.0
-    if total_budget > 0:
-        budget_utilized_percent = float(total_expense / total_budget) * 100.0
-
-    # Today's Activities
-    today_dt = get_naive_local_now().replace(hour=0, minute=0, second=0, microsecond=0)
-    todays_activities = (
-        await db.scalar(
-            select(func.count(ActivityLog.id)).where(
-                ActivityLog.created_at >= today_dt,
-                ActivityLog.entity == "project",
-                ActivityLog.entity_id.in_(project_ids),
-            )
-        )
-        or 0
-    )
-
-    return PMSummaryOut(
-        total_projects=total,
-        active_projects=active,
-        completed_projects=completed,
-        delayed_projects=delayed,
-        pending_approvals=pending_approvals or 0,
-        open_issues=open_issues or 0,
-        budget_utilized_percent=round(budget_utilized_percent, 2),
-        todays_activities=todays_activities,
+    version = await r.get_cache_version(redis, VERSION_KEY)
+    return await cache_get_set(
+        redis, f"pm_summary:{current_user.company_id}:{current_user.id}", version, logic, version_key=VERSION_KEY
     )
 
 
@@ -3306,7 +3318,7 @@ async def labour_dashboard(
         applicable_start = assigned_date
 
     applicable_end = today
-    
+
     total_days = 0
     if applicable_start <= applicable_end:
         # Assuming no specific weekly off configured globally, elapsed days = total days
@@ -3314,7 +3326,7 @@ async def labour_dashboard(
 
     present_days = sum(1 for r in month_rows if r.status == AttendanceStatus.PRESENT)
     half_days = sum(1 for r in month_rows if r.status == AttendanceStatus.HALF_DAY)
-    
+
     # Absent days is applicable days minus present and half days
     absent_days = max(0, total_days - present_days - half_days)
 

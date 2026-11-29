@@ -1,5 +1,6 @@
 import json
-from typing import Any, Optional
+import time
+from typing import Any, Dict, Optional
 
 import orjson
 from redis.asyncio import Redis
@@ -7,6 +8,28 @@ from redis.asyncio.client import Pipeline
 from redis.exceptions import RedisError
 from app.core.logger import logger
 from app.core.config import settings
+
+# Maps version_key -> timestamp of last invalidation failure.
+# When Redis fails during bump_cache_version, this ensures reads do not serve potentially stale cached entries.
+_invalidation_failures: Dict[str, float] = {}
+
+
+def mark_invalidation_failure(version_key: str) -> None:
+    _invalidation_failures[version_key] = time.time()
+
+
+def clear_invalidation_failure(version_key: str) -> None:
+    _invalidation_failures.pop(version_key, None)
+
+
+def is_invalidation_failed(version_key: str, max_age_seconds: int = 300) -> bool:
+    ts = _invalidation_failures.get(version_key)
+    if ts is None:
+        return False
+    if (time.time() - ts) > max_age_seconds:
+        _invalidation_failures.pop(version_key, None)
+        return False
+    return True
 
 
 LUA_ATOMIC_GETDEL = """
@@ -81,7 +104,11 @@ async def cache_set_json(redis: Redis, key: str, value: Any, ttl_seconds: int = 
         logger.warning(f"Cache serialization failed key={key}: {exc}")
 
 
-async def get_cache_version(redis: Redis, version_key: str, default: int = 1) -> int:
+async def get_cache_version(redis: Redis, version_key: str, default: int = 1) -> Optional[int]:
+    # If invalidation recently failed on this worker, return None to trigger fresh DB read
+    if is_invalidation_failed(version_key, max_age_seconds=getattr(settings, "REDIS_CACHE_TTL_SECONDS", 300)):
+        logger.info(f"Cache version lookup bypassed for key={version_key} due to active invalidation failure fallback.")
+        return None
     if redis is None:
         return default
     try:
@@ -97,14 +124,20 @@ async def get_cache_version(redis: Redis, version_key: str, default: int = 1) ->
         return default
 
 
-async def bump_cache_version(redis: Redis, version_key: str) -> int:
+async def bump_cache_version(redis: Redis, version_key: str) -> Optional[int]:
     if redis is None:
-        return 1
+        mark_invalidation_failure(version_key)
+        return None
     # Atomic increment prevents cache stampedes across concurrent workers.
     try:
-        return int(await redis.incr(version_key))
+        new_version = int(await redis.incr(version_key))
+        clear_invalidation_failure(version_key)
+        return new_version
     except (RedisError, OSError) as exc:
-        logger.warning(f"Redis bump version failed key={version_key}: {exc}")
-        return 1
+        mark_invalidation_failure(version_key)
+        logger.warning(
+            f"Redis bump version failed key={version_key}: {exc}. Activated cache-freshness fallback."
+        )
+        return None
 
 
