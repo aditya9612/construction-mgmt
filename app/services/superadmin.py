@@ -37,6 +37,8 @@ from app.schemas.superadmin import (
     SuperAdminProfileUpdate,
     SuperAdminChangePassword,
     SuperAdminPasswordChangeResponse,
+    SuperAdminCreateRequest,
+    SuperAdminCreateResponse,
 )
 from app.schemas.user import UserOut
 from app.utils.helpers import AppError, NotFoundError, ConflictError, BadRequestError
@@ -1638,6 +1640,74 @@ class SuperAdminService:
             success=True,
             message="Password changed successfully",
         )
+
+    async def create_super_admin(
+        self,
+        db: AsyncSession,
+        data: SuperAdminCreateRequest,
+    ) -> SuperAdminCreateResponse:
+        clean_email = str(data.email).strip().lower()
+
+        # 1. Check email uniqueness across all users
+        existing_email = await db.scalar(
+            select(User.id).where(User.email == clean_email).limit(1)
+        )
+        if existing_email:
+            raise ConflictError("Email already registered")
+
+        # 2. Check mobile uniqueness if provided
+        clean_mobile = str(data.mobile).strip() if data.mobile else None
+        if clean_mobile:
+            existing_mobile = await db.scalar(
+                select(User.id).where(User.mobile == clean_mobile).limit(1)
+            )
+            if existing_mobile:
+                raise ConflictError("Mobile number already registered")
+
+        # 3. Create Super Admin entity
+        super_admin = User(
+            email=clean_email,
+            full_name=data.full_name.strip(),
+            mobile=clean_mobile,
+            hashed_password=get_password_hash(data.password),
+            role=UserRole.ADMIN.value,
+            is_active=True,
+            is_super_admin=True,
+            company_id=None,
+        )
+        db.add(super_admin)
+        await db.flush()
+
+        # 4. Record audit activity
+        audit_log = ActivityLog(
+            action="SUPER_ADMIN_CREATED",
+            entity="User",
+            entity_id=super_admin.id,
+            performed_by=super_admin.id,
+            details={
+                "email": clean_email,
+                "full_name": super_admin.full_name,
+                "timestamp": datetime.utcnow().isoformat(),
+            },
+        )
+        db.add(audit_log)
+
+        await db.commit()
+        await db.refresh(super_admin)
+
+        return SuperAdminCreateResponse(
+            id=super_admin.id,
+            email=super_admin.email,
+            full_name=super_admin.full_name,
+            mobile=super_admin.mobile,
+            role=super_admin.role,
+            is_super_admin=super_admin.is_super_admin,
+            is_active=super_admin.is_active,
+            company_id=super_admin.company_id,
+            created_at=super_admin.created_at,
+            message="Super Admin created successfully",
+        )
+
 
 
 def get_superadmin_service() -> SuperAdminService:

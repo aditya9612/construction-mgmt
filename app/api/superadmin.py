@@ -33,10 +33,33 @@ from app.schemas.superadmin import (
     SuperAdminProfileUpdate,
     SuperAdminChangePassword,
     SuperAdminPasswordChangeResponse,
+    SuperAdminCreateRequest,
+    SuperAdminCreateResponse,
 )
 from app.schemas.user import UserOut
 from app.schemas.base import PaginatedResponse
 from app.services.superadmin import get_superadmin_service, SuperAdminService
+
+public_router = APIRouter(
+    prefix="/superadmin",
+    tags=["superadmin"],
+)
+
+
+@public_router.post(
+    "/create-superadmin",
+    response_model=SuperAdminCreateResponse,
+    status_code=201,
+    summary="Create Super Admin",
+    description="Bootstrap endpoint to register a new platform Super Admin. Open access for initial administrative setup.",
+)
+async def create_super_admin(
+    data: SuperAdminCreateRequest = Body(...),
+    db: AsyncSession = Depends(get_db_session),
+    service: SuperAdminService = Depends(get_superadmin_service),
+):
+    return await service.create_super_admin(db=db, data=data)
+
 
 router = APIRouter(
     prefix="/superadmin",

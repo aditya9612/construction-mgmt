@@ -289,4 +289,25 @@ class SuperAdminPasswordChangeResponse(BaseSchema):
     message: str = "Password changed successfully"
 
 
+class SuperAdminCreateRequest(BaseSchema):
+    email: EmailStr
+    password: constr(min_length=8, max_length=128)  # type: ignore
+    full_name: constr(min_length=2, max_length=100)  # type: ignore
+    mobile: Optional[constr(min_length=10, max_length=20)] = None  # type: ignore
+
+
+class SuperAdminCreateResponse(BaseSchema):
+    id: int
+    email: EmailStr
+    full_name: Optional[str] = None
+    mobile: Optional[str] = None
+    role: str
+    is_super_admin: bool = True
+    is_active: bool = True
+    company_id: Optional[int] = None
+    created_at: Optional[datetime] = None
+    message: str = "Super Admin created successfully"
+
+
+
 
