@@ -7,6 +7,10 @@ import os
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, FastAPI, Request
+from fastapi.openapi.docs import (
+    get_swagger_ui_html,
+    get_swagger_ui_oauth2_redirect_html,
+)
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 from redis.exceptions import RedisError, ConnectionError as RedisConnectionError
@@ -182,7 +186,28 @@ async def lifespan(app: FastAPI):
 
 
 def create_app() -> FastAPI:
-    application = FastAPI(title=settings.APP_NAME, version="0.1.0", lifespan=lifespan)
+    application = FastAPI(
+        title=settings.APP_NAME,
+        version="0.1.0",
+        docs_url=None,
+        redoc_url="/redoc",
+        lifespan=lifespan,
+    )
+
+    @application.get("/docs", include_in_schema=False)
+    async def custom_swagger_ui_html():
+        return get_swagger_ui_html(
+            openapi_url=application.openapi_url or "/openapi.json",
+            title=f"{application.title} - Swagger UI",
+            oauth2_redirect_url=application.swagger_ui_oauth2_redirect_url or "/docs/oauth2-redirect",
+            swagger_js_url="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.32.15/swagger-ui-bundle.js",
+            swagger_css_url="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.32.15/swagger-ui.css",
+            swagger_ui_parameters={"filter": True},
+        )
+
+    @application.get("/docs/oauth2-redirect", include_in_schema=False)
+    async def swagger_ui_redirect():
+        return get_swagger_ui_oauth2_redirect_html()
 
     #  CORS CONFIG (MAIN FIX)
     origins = [
