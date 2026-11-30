@@ -531,6 +531,8 @@ PERMISSION_ALIASES: dict[str, list[str]] = {
     "po.update": ["purchase_orders.edit"],
     "purchase_orders.edit": ["po.update"],
     "po.edit": ["purchase_orders.edit"],
+    "po.delete": ["purchase_orders.delete"],
+    "purchase_orders.delete": ["po.delete"],
     # Inward / GRN aliases
     "inward.create": ["inventory.create", "materials.create"],
     "inward.post": ["inventory.approve"],

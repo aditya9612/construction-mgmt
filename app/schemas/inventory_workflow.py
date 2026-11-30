@@ -47,6 +47,22 @@ class PurchaseOrderCreate(BaseModel):
     items: List[PurchaseOrderItemCreate]
 
 
+class PurchaseOrderUpdate(BaseModel):
+    supplier_id: Optional[int] = None
+    project_id: Optional[int] = None
+    is_company_wide: Optional[bool] = None
+    boq_item_id: Optional[int] = None
+    po_number: Optional[str] = None
+    items: Optional[List[PurchaseOrderItemCreate]] = None
+    # Single-item / legacy fields:
+    material_id: Optional[int] = None
+    material_master_id: Optional[int] = None
+    material_name: Optional[str] = None
+    quantity: Optional[Decimal] = None
+    rate: Optional[Decimal] = None
+    unit: Optional[str] = None
+
+
 class PurchaseOrderOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

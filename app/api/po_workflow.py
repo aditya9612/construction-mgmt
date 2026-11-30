@@ -3,19 +3,27 @@ from fastapi import APIRouter, Depends, Query, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db_session
-from app.core.dependencies import get_current_active_user, require_permission
+from app.core.dependencies import get_current_active_user, require_permission, get_request_redis
 from app.models.user import User
 from app.schemas.inventory_workflow import (
     PurchaseOrderCreate,
+    PurchaseOrderUpdate,
     PurchaseOrderOut,
 )
+from app.schemas.material import MessageResponse
 from app.services.po_service import (
     create_purchase_order,
     approve_purchase_order,
     get_purchase_order,
     list_purchase_orders,
+    update_purchase_order,
+    delete_purchase_order,
 )
+from app.cache.redis import bump_cache_version
 from app.utils.helpers import NotFoundError
+
+VERSION_KEY = "cache_version:materials"
+DASHBOARD_VERSION_KEY = "dashboard_version"
 
 router = APIRouter(prefix="/purchase-orders", tags=["Purchase Orders Workflow"])
 
@@ -113,3 +121,52 @@ async def get_po_endpoint(
         raise NotFoundError(f"Purchase Order {po_id} not found")
     _enforce_company_isolation(current_user, po.company_id)
     return po
+
+
+@router.put("/{po_id}", response_model=PurchaseOrderOut)
+async def update_po_endpoint(
+    po_id: int,
+    payload: PurchaseOrderUpdate,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(require_permission("po.edit")),
+    redis=Depends(get_request_redis),
+):
+    """Updates an existing Purchase Order."""
+    eff_comp = _enforce_company_isolation(current_user, None)
+    update_dict = payload.model_dump(exclude_unset=True)
+    po = await update_purchase_order(
+        db=db,
+        po_id=po_id,
+        user_id=current_user.id,
+        company_id=eff_comp,
+        update_data=update_dict,
+    )
+    if redis:
+        await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+    return po
+
+
+@router.delete("/{po_id}", response_model=MessageResponse)
+async def delete_po_endpoint(
+    po_id: int,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(require_permission("po.delete")),
+    redis=Depends(get_request_redis),
+):
+    """Soft deletes/cancels a Purchase Order if not pending, approved, or received."""
+    eff_comp = _enforce_company_isolation(current_user, None)
+    res = await delete_purchase_order(
+        db=db,
+        po_id=po_id,
+        user_id=current_user.id,
+        company_id=eff_comp,
+    )
+    if redis:
+        await bump_cache_version(redis, VERSION_KEY)
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+    return MessageResponse(
+        success=res["success"],
+        message=res["message"],
+        resource_id=res["resource_id"],
+    )

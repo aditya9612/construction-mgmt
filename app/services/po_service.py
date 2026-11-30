@@ -11,6 +11,7 @@ from app.models.purchase_order import PurchaseOrderItem
 from app.models.project import Project
 from app.models.company import Company
 from app.models.master_data import MaterialMaster, Unit
+from app.models.inventory import GoodsReceiptNote
 from app.services.sequence_service import allocate_material_code
 from app.services.notification_service import create_notification, notify_company_stakeholders
 from app.utils.helpers import AppError, NotFoundError
@@ -205,7 +206,10 @@ async def approve_purchase_order(
     stmt = (
         select(PurchaseOrder)
         .options(selectinload(PurchaseOrder.items))
-        .where(PurchaseOrder.id == po_id)
+        .where(
+            PurchaseOrder.id == po_id,
+            PurchaseOrder.is_deleted == False,
+        )
         .with_for_update()
     )
     result = await db.execute(stmt)
@@ -249,7 +253,10 @@ async def get_purchase_order(
             selectinload(PurchaseOrder.supplier),
             selectinload(PurchaseOrder.project),
         )
-        .where(PurchaseOrder.id == po_id)
+        .where(
+            PurchaseOrder.id == po_id,
+            PurchaseOrder.is_deleted == False,
+        )
     )
     result = await db.execute(stmt)
     return result.scalar_one_or_none()
@@ -309,4 +316,297 @@ def recalculate_po_status(po: PurchaseOrder) -> str:
         return "RECEIVED"
 
     return "PARTIALLY_RECEIVED"
+
+
+async def update_purchase_order(
+    db: AsyncSession,
+    po_id: int,
+    user_id: int,
+    company_id: Optional[int],
+    update_data: Dict[str, Any],
+) -> PurchaseOrder:
+    """
+    Updates an existing Purchase Order and synchronizes its line items.
+    Enforces tenant isolation, Material Master validation, and strict status protection.
+    """
+    stmt = (
+        select(PurchaseOrder)
+        .options(
+            selectinload(PurchaseOrder.items),
+            selectinload(PurchaseOrder.supplier),
+            selectinload(PurchaseOrder.project),
+        )
+        .where(
+            PurchaseOrder.id == po_id,
+            PurchaseOrder.is_deleted == False,
+        )
+        .with_for_update()
+    )
+    po = (await db.execute(stmt)).scalar_one_or_none()
+    if not po or po.is_deleted:
+        raise NotFoundError("PO not found")
+
+    effective_company_id = company_id or po.company_id
+    if company_id is not None and po.company_id is not None and po.company_id != company_id:
+        raise AppError(status_code=403, message="Forbidden: Cross-company access is strictly prohibited")
+
+    if po.status in ["PENDING", "APPROVED", "PARTIALLY_RECEIVED", "RECEIVED", "CANCELLED"]:
+        raise AppError(
+            status_code=400,
+            message=f"Cannot edit a Purchase Order that is pending or approved.",
+        )
+
+    if any((it.received_quantity or Decimal("0.000")) > Decimal("0.000") for it in (po.items or [])):
+        raise AppError(
+            status_code=400,
+            message="Cannot edit a Purchase Order that has received items.",
+        )
+
+    # 1. Project updates
+    if "project_id" in update_data and update_data["project_id"] is not None:
+        new_proj = await db.get(Project, update_data["project_id"])
+        if not new_proj:
+            raise NotFoundError("Project not found")
+        if new_proj.company_id is not None and effective_company_id is not None and new_proj.company_id != effective_company_id:
+            raise AppError(status_code=403, message="Forbidden: Project belongs to another company")
+        po.project_id = update_data["project_id"]
+
+    # 2. Supplier updates
+    if "supplier_id" in update_data and update_data["supplier_id"] is not None:
+        new_sup = await db.get(Supplier, update_data["supplier_id"])
+        if not new_sup or new_sup.is_deleted:
+            raise NotFoundError("Supplier not found")
+        if new_sup.company_id is not None and effective_company_id is not None and new_sup.company_id != effective_company_id:
+            raise AppError(status_code=403, message="Forbidden: Supplier belongs to another company")
+        po.supplier_id = update_data["supplier_id"]
+
+    if "boq_item_id" in update_data:
+        po.boq_item_id = update_data["boq_item_id"]
+    if "is_company_wide" in update_data and update_data["is_company_wide"] is not None:
+        po.is_company_wide = update_data["is_company_wide"]
+    if "po_number" in update_data and update_data["po_number"]:
+        po.po_number = update_data["po_number"]
+
+    # 3. Items updates
+    if update_data.get("items") and len(update_data["items"]) > 0:
+        validated_items = []
+        total_qty = Decimal("0.000")
+        total_amt = Decimal("0.00")
+
+        for item_data in update_data["items"]:
+            qty = Decimal(str(item_data.get("quantity", "0.000")))
+            rate = Decimal(str(item_data.get("rate", "0.00")))
+            if qty <= Decimal("0.000") or rate <= Decimal("0.00"):
+                raise AppError(status_code=400, message="Item quantity and rate must be greater than zero")
+            item_total = (qty * rate).quantize(Decimal("0.01"))
+            total_qty += qty
+            total_amt += item_total
+
+            mat_master_id = item_data.get("material_master_id")
+            mat_id = item_data.get("material_id")
+            if not mat_master_id and not mat_id:
+                raise AppError(status_code=400, message="A valid material_master_id is required for every line item")
+
+            if mat_id:
+                mat_record = await db.get(Material, mat_id)
+                if not mat_record or mat_record.is_deleted:
+                    raise NotFoundError(f"Material with ID {mat_id} not found")
+                if po.project_id and mat_record.project_id != po.project_id:
+                    raise AppError(status_code=400, message=f"Material {mat_id} does not belong to Project {po.project_id}")
+                if mat_record.supplier_id != po.supplier_id:
+                    raise AppError(status_code=400, message=f"Material {mat_id} does not belong to Supplier {po.supplier_id}")
+                if not mat_master_id:
+                    if not mat_record.material_master_id:
+                        raise AppError(status_code=400, message=f"Material {mat_id} has no linked Material Master record")
+                    mat_master_id = mat_record.material_master_id
+
+            mat_master = await db.get(MaterialMaster, mat_master_id)
+            if not mat_master:
+                raise NotFoundError(f"Material Master with ID {mat_master_id} not found")
+            if not mat_master.is_active:
+                raise AppError(status_code=400, message=f"Material Master '{mat_master.name}' is inactive")
+            if mat_master.company_id is not None and effective_company_id is not None and mat_master.company_id != effective_company_id:
+                raise AppError(status_code=403, message="Forbidden: Material Master belongs to a different company")
+
+            unit_name = item_data.get("unit")
+            if not unit_name and mat_master.unit_id:
+                unit_obj = await db.get(Unit, mat_master.unit_id)
+                if unit_obj:
+                    unit_name = unit_obj.name
+
+            validated_items.append({
+                "mat_master_id": mat_master.id,
+                "mat_id": mat_id,
+                "mat_name": mat_master.name,
+                "qty": qty,
+                "rate": rate,
+                "item_total": item_total,
+                "unit": unit_name,
+            })
+
+        for old_item in list(po.items or []):
+            await db.delete(old_item)
+        if po.items is not None:
+            po.items.clear()
+
+        for v in validated_items:
+            new_it = PurchaseOrderItem(
+                purchase_order_id=po.id,
+                material_master_id=v["mat_master_id"],
+                material_id=v["mat_id"],
+                material_name=v["mat_name"],
+                quantity=v["qty"],
+                received_quantity=Decimal("0.000"),
+                rate=v["rate"],
+                total_amount=v["item_total"],
+                unit=v["unit"],
+                status="PENDING",
+            )
+            db.add(new_it)
+
+        first = validated_items[0]
+        po.material_id = first["mat_id"]
+        po.material_name = first["mat_name"]
+        po.rate = first["rate"]
+        po.quantity = total_qty
+        po.total_amount = total_amt
+    else:
+        # Legacy / single item direct update
+        new_qty = Decimal(str(update_data["quantity"])) if "quantity" in update_data and update_data["quantity"] is not None else po.quantity
+        new_rate = Decimal(str(update_data["rate"])) if "rate" in update_data and update_data["rate"] is not None else po.rate
+        if (new_qty is not None and new_qty <= Decimal("0.000")) or (new_rate is not None and new_rate <= Decimal("0.00")):
+            raise AppError(status_code=400, message="Invalid quantity or rate")
+
+        mat_master_id = update_data.get("material_master_id")
+        mat_id = update_data.get("material_id") or po.material_id
+
+        if mat_id:
+            mat_record = await db.get(Material, mat_id)
+            if not mat_record or mat_record.is_deleted:
+                raise NotFoundError(f"Material with ID {mat_id} not found")
+            if po.project_id and mat_record.project_id != po.project_id:
+                raise AppError(status_code=400, message="Material does not belong to project")
+            if po.supplier_id and mat_record.supplier_id != po.supplier_id:
+                raise AppError(status_code=400, message="Material does not belong to supplier")
+            if not mat_master_id:
+                mat_master_id = mat_record.material_master_id
+
+        if mat_master_id:
+            mat_master = await db.get(MaterialMaster, mat_master_id)
+            if not mat_master or not mat_master.is_active:
+                raise AppError(status_code=400, message="Linked Material Master record is invalid or inactive")
+            if mat_master.company_id is not None and effective_company_id is not None and mat_master.company_id != effective_company_id:
+                raise AppError(status_code=403, message="Forbidden: Material Master belongs to a different company")
+            po.material_name = mat_master.name
+        elif "material_name" in update_data and update_data["material_name"]:
+            po.material_name = update_data["material_name"]
+
+        po.material_id = mat_id
+        po.quantity = new_qty
+        po.rate = new_rate
+        if new_qty is not None and new_rate is not None:
+            po.total_amount = (new_qty * new_rate).quantize(Decimal("0.01"))
+
+        if po.items and len(po.items) > 0:
+            first_item = po.items[0]
+            if mat_master_id:
+                first_item.material_master_id = mat_master_id
+            if mat_id:
+                first_item.material_id = mat_id
+            first_item.material_name = po.material_name
+            if new_qty:
+                first_item.quantity = new_qty
+            if new_rate:
+                first_item.rate = new_rate
+            if po.total_amount:
+                first_item.total_amount = po.total_amount
+        elif mat_master_id and new_qty and new_rate:
+            new_item = PurchaseOrderItem(
+                purchase_order_id=po.id,
+                material_master_id=mat_master_id,
+                material_id=mat_id,
+                material_name=po.material_name or f"Material {mat_master_id}",
+                quantity=new_qty,
+                received_quantity=Decimal("0.000"),
+                rate=new_rate,
+                total_amount=po.total_amount or Decimal("0.00"),
+                status="PENDING",
+            )
+            db.add(new_item)
+
+    await db.flush()
+    return po
+
+
+async def delete_purchase_order(
+    db: AsyncSession,
+    po_id: int,
+    user_id: int,
+    company_id: Optional[int],
+) -> Dict[str, Any]:
+    """
+    Safely soft-deletes a Purchase Order and its items if not approved or received.
+    Enforces company isolation and checks for dependent GRNs or received stock.
+    """
+    stmt = (
+        select(PurchaseOrder)
+        .options(
+            selectinload(PurchaseOrder.items),
+        )
+        .where(
+            PurchaseOrder.id == po_id,
+            PurchaseOrder.is_deleted == False,
+        )
+        .with_for_update()
+    )
+    po = (await db.execute(stmt)).scalar_one_or_none()
+    if not po or po.is_deleted:
+        raise NotFoundError("PO not found")
+
+    if company_id is not None and po.company_id is not None and po.company_id != company_id:
+        raise AppError(status_code=403, message="Forbidden: Cross-company access is strictly prohibited")
+
+    if po.status in ["PENDING", "APPROVED"]:
+        raise AppError(
+            status_code=400,
+            message="Cannot delete a Purchase Order that is pending or approved.",
+        )
+    if po.status in ["PARTIALLY_RECEIVED", "RECEIVED"]:
+        raise AppError(
+            status_code=400,
+            message=f"Cannot delete a Purchase Order that has received items (status: {po.status}).",
+        )
+
+    # Check dependent GRNs
+    grn_stmt = (
+        select(GoodsReceiptNote.id)
+        .where(
+            GoodsReceiptNote.purchase_order_id == po_id,
+            GoodsReceiptNote.status != "CANCELLED",
+        )
+        .limit(1)
+    )
+    if (await db.execute(grn_stmt)).scalar_one_or_none():
+        raise AppError(
+            status_code=400,
+            message="Cannot delete Purchase Order with associated Goods Receipt Notes (GRN).",
+        )
+
+    if any((it.received_quantity or Decimal("0.000")) > Decimal("0.000") for it in (po.items or [])):
+        raise AppError(
+            status_code=400,
+            message="Cannot delete a Purchase Order that has received items.",
+        )
+
+    po.is_deleted = True
+    po.status = "CANCELLED"
+    for item in (po.items or []):
+        item.is_deleted = True
+
+    await db.flush()
+    return {
+        "success": True,
+        "message": "Purchase order deleted successfully",
+        "resource_id": po_id,
+    }
 

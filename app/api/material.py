@@ -88,6 +88,13 @@ from sqlalchemy.orm import selectinload
 from fastapi.responses import FileResponse, StreamingResponse
 from starlette.background import BackgroundTask
 from app.services.notification_service import create_notification
+from app.services.po_service import (
+    create_purchase_order,
+    get_purchase_order,
+    list_purchase_orders,
+    update_purchase_order,
+    delete_purchase_order,
+)
 
 from app.models import project as proj_model
 import os
@@ -1770,119 +1777,52 @@ async def get_material_alerts(
 # ================= PURCHASE ORDERS =================
 
 
-@router.post("/purchase-orders", response_model=PurchaseOrderOut, status_code=201)
+@router.post(
+    "/purchase-orders",
+    response_model=PurchaseOrderOut,
+    status_code=201,
+    deprecated=True,
+    summary="[DEPRECATED] Create Purchase Order",
+    description="Deprecated legacy route. Use POST /api/v1/purchase-orders/create instead.",
+)
 async def create_po(
     payload: PurchaseOrderCreate,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("purchase_orders.create")),
     redis=Depends(get_request_redis),
 ):
-
     try:
         await assert_project_access(
             db, project_id=payload.project_id, current_user=current_user
         )
     except Exception:
         raise NotFoundError("Project not found")
-    if payload.quantity <= 0 or payload.rate <= 0:
-        raise HTTPException(400, "Quantity and rate must be greater than 0")
 
-    project = await db.get(Project, payload.project_id)
-    if not project:
-        raise NotFoundError("Project not found")
-    if project.company_id is None:
-        raise HTTPException(400, "Project must belong to a company")
-
-    if not getattr(current_user, "is_super_admin", False):
-        if current_user.company_id is not None and project.company_id != current_user.company_id:
-            raise HTTPException(403, "Forbidden: Project belongs to another company")
-
-    effective_company_id = project.company_id
-
-    supplier = await db.get(Supplier, payload.supplier_id)
-    if not supplier:
-        raise NotFoundError("Supplier not found")
-    if supplier.company_id is not None and supplier.company_id != effective_company_id:
-        raise HTTPException(403, "Forbidden: Supplier belongs to a different company")
-
-    if current_user.role != UserRole.ADMIN.value and not getattr(current_user, "is_super_admin", False) and payload.project_id not in (
-        current_user.allowed_projects or []
+    if (
+        current_user.role != UserRole.ADMIN.value
+        and not getattr(current_user, "is_super_admin", False)
+        and payload.project_id not in (current_user.allowed_projects or [])
     ):
         raise HTTPException(403, "Access denied")
 
-    material = await db.get(Material, payload.material_id)
-    if not material or material.is_deleted:
-        raise HTTPException(404, "Material not found")
+    items_dicts = [
+        {
+            "material_id": payload.material_id,
+            "quantity": payload.quantity,
+            "rate": payload.rate,
+        }
+    ]
 
-    if material.supplier_id != payload.supplier_id:
-        raise HTTPException(400, "Material does not belong to supplier")
-
-    if material.project_id != payload.project_id:
-        raise HTTPException(400, "Material does not belong to project")
-
-    if not material.material_master_id:
-        raise HTTPException(400, "Project material has no linked Material Master record")
-
-    mat_master = await db.get(MaterialMaster, material.material_master_id)
-    if not mat_master or not mat_master.is_active:
-        raise HTTPException(400, "Linked Material Master record is invalid or inactive")
-
-    if mat_master.company_id is not None and mat_master.company_id != effective_company_id:
-        raise HTTPException(403, "Forbidden: Material Master belongs to a different company")
-
-    unit_name = None
-    if mat_master.unit_id:
-        unit_obj = await db.get(Unit, mat_master.unit_id)
-        if unit_obj:
-            unit_name = unit_obj.name
-
-    total_amount = payload.quantity * payload.rate
-    po_num = f"PO-{datetime.utcnow().strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
-
-    po = PurchaseOrder(
-        po_number=po_num,
-        company_id=effective_company_id,
+    po = await create_purchase_order(
+        db=db,
+        company_id=current_user.company_id,
+        user_id=current_user.id,
         supplier_id=payload.supplier_id,
-        boq_item_id=payload.boq_item_id,
+        items=items_dicts,
         project_id=payload.project_id,
-        material_id=payload.material_id,
-        material_name=mat_master.name,
-        quantity=payload.quantity,
-        rate=payload.rate,
-        total_amount=total_amount,
-        status="CREATED",
+        boq_item_id=payload.boq_item_id,
     )
 
-    db.add(po)
-    await db.flush()
-
-    # Synchronize line item in purchase_order_items for workflow & report consistency
-    po_item = PurchaseOrderItem(
-        purchase_order_id=po.id,
-        material_master_id=mat_master.id,
-        material_id=material.id,
-        material_name=mat_master.name,
-        quantity=payload.quantity,
-        received_quantity=Decimal("0.000"),
-        rate=payload.rate,
-        total_amount=total_amount,
-        unit=unit_name,
-        status="PENDING",
-    )
-    db.add(po_item)
-    db.add(
-        ActivityLog(
-            action="CREATE_PO",
-            entity="project",
-            entity_id=payload.project_id,
-            performed_by=current_user.id,
-            details={
-                "message": f"Purchase Order created for {payload.quantity} {material.material_name}"
-            },
-        )
-    )
-    await db.commit()
-    await db.refresh(po)
     if redis:
         await bump_cache_version(redis, VERSION_KEY)
         await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
@@ -1893,31 +1833,42 @@ async def create_po(
 # ==============================================================
 
 
-@router.get("/purchase-orders/{id}", response_model=PurchaseOrderOut)
+@router.get(
+    "/purchase-orders/{id}",
+    response_model=PurchaseOrderOut,
+    deprecated=True,
+    summary="[DEPRECATED] Get Purchase Order",
+    description="Deprecated legacy route. Use GET /api/v1/purchase-orders/{po_id} instead.",
+)
 async def get_po(
     id: int,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("purchase_orders.view")),
 ):
-
-    _po = await db.get(PurchaseOrder, id)
-    if not _po or _po.is_deleted:
-        raise NotFoundError("PO not found")
-    try:
-        await assert_project_access(
-            db, project_id=_po.project_id, current_user=current_user
-        )
-    except Exception:
-        raise NotFoundError("PO not found")
-    po = await db.get(PurchaseOrder, id)
-
+    po = await get_purchase_order(db=db, po_id=id)
     if not po or po.is_deleted:
-        raise HTTPException(404, "PO not found")
+        raise NotFoundError("PO not found")
 
-    if current_user.role != UserRole.ADMIN.value and po.project_id not in (
-        current_user.allowed_projects or []
-    ):
-        raise HTTPException(403, "Access denied")
+    if po.project_id:
+        try:
+            await assert_project_access(
+                db, project_id=po.project_id, current_user=current_user
+            )
+        except Exception:
+            raise NotFoundError("PO not found")
+
+    if not getattr(current_user, "is_super_admin", False):
+        if (
+            current_user.company_id is not None
+            and po.company_id is not None
+            and po.company_id != current_user.company_id
+        ):
+            raise HTTPException(403, "Forbidden: Cross-company access is strictly prohibited")
+        if (
+            current_user.role != UserRole.ADMIN.value
+            and po.project_id not in (current_user.allowed_projects or [])
+        ):
+            raise HTTPException(403, "Access denied")
 
     return build_po_response(po)
 
@@ -1925,7 +1876,13 @@ async def get_po(
 # ==============================================================
 
 
-@router.get("/purchase-orders", response_model=List[PurchaseOrderOut])
+@router.get(
+    "/purchase-orders",
+    response_model=List[PurchaseOrderOut],
+    deprecated=True,
+    summary="[DEPRECATED] List Purchase Orders",
+    description="Deprecated legacy route. Use GET /api/v1/purchase-orders/list instead.",
+)
 async def list_po(
     project_id: Optional[int] = Query(None, description="Filter by project ID"),
     skip: int = 0,
@@ -1940,36 +1897,38 @@ async def list_po(
             )
         except Exception:
             raise NotFoundError("Project not found")
+        if (
+            current_user.role != UserRole.ADMIN.value
+            and not getattr(current_user, "is_super_admin", False)
+            and project_id not in (current_user.allowed_projects or [])
+        ):
+            raise HTTPException(403, "Access denied")
 
-    if current_user.company_id is None:
+    if current_user.company_id is None and not getattr(current_user, "is_super_admin", False):
         return []
 
     limit = min(max(limit, 1), 100)
-
-    query = (
-        select(PurchaseOrder)
-        .join(Project, Project.id == PurchaseOrder.project_id)
-        .where(
-            PurchaseOrder.is_deleted == False,
-            Project.company_id == current_user.company_id,
-        )
-        .order_by(PurchaseOrder.id.desc())
+    pos = await list_purchase_orders(
+        db=db,
+        company_id=current_user.company_id,
+        project_id=project_id,
+        skip=skip,
+        limit=limit,
     )
 
-    if project_id is not None:
-        query = query.where(PurchaseOrder.project_id == project_id)
-
-    query = query.offset(skip).limit(limit)
-
-    rows = (await db.execute(query)).scalars().all()
-
-    return [build_po_response(r) for r in rows]
+    return [build_po_response(r) for r in pos]
 
 
 # ==============================================================
 
 
-@router.put("/purchase-orders/{id}", response_model=PurchaseOrderOut)
+@router.put(
+    "/purchase-orders/{id}",
+    response_model=PurchaseOrderOut,
+    deprecated=True,
+    summary="[DEPRECATED] Update Purchase Order",
+    description="Deprecated legacy route. Use PUT /api/v1/purchase-orders/{po_id} instead.",
+)
 async def update_po(
     id: int,
     payload: PurchaseOrderCreate,
@@ -1986,42 +1945,19 @@ async def update_po(
         )
     except Exception:
         raise NotFoundError("PO not found")
-    obj = await db.get(PurchaseOrder, id)
 
-    if not obj or obj.is_deleted:
-        raise HTTPException(404, "PO not found")
-
-    if current_user.role != UserRole.ADMIN.value and obj.project_id not in (
+    if current_user.role != UserRole.ADMIN.value and _po.project_id not in (
         current_user.allowed_projects or []
     ):
         raise HTTPException(403, "Access denied")
 
-    if obj.status in ["PENDING", "APPROVED"]:
-        raise HTTPException(
-            400, "Cannot edit a Purchase Order that is pending or approved."
-        )
-
-    if payload.quantity <= 0 or payload.rate <= 0:
-        raise HTTPException(400, "Invalid quantity or rate")
-
-    material = await db.get(Material, payload.material_id)
-    if not material:
-        raise HTTPException(404, "Material not found")
-
-    if material.supplier_id != payload.supplier_id:
-        raise HTTPException(400, "Material does not belong to supplier")
-
-    if material.project_id != payload.project_id:
-        raise HTTPException(400, "Material does not belong to project")
-
-    obj.supplier_id = payload.supplier_id
-    obj.project_id = payload.project_id
-    obj.material_id = payload.material_id
-    obj.material_name = material.material_name
-    obj.quantity = payload.quantity
-    obj.rate = payload.rate
-    obj.total_amount = payload.quantity * payload.rate
-
+    obj = await update_purchase_order(
+        db=db,
+        po_id=id,
+        user_id=current_user.id,
+        company_id=current_user.company_id,
+        update_data=payload.model_dump(exclude_unset=True),
+    )
     await db.commit()
     await db.refresh(obj)
     if redis:
@@ -2037,8 +1973,9 @@ async def update_po(
 @router.delete(
     "/purchase-orders/{id}",
     response_model=MessageResponse,
-    summary="Delete Purchase Order",
-    description="Soft deletes a purchase order if not pending or approved.",
+    deprecated=True,
+    summary="[DEPRECATED] Delete Purchase Order",
+    description="Deprecated legacy route. Use DELETE /api/v1/purchase-orders/{po_id} instead.",
 )
 async def delete_po(
     id: int,
@@ -2046,7 +1983,6 @@ async def delete_po(
     current_user: User = Depends(require_permission("purchase_orders.delete")),
     redis=Depends(get_request_redis),
 ):
-
     _po = await db.get(PurchaseOrder, id)
     if not _po or _po.is_deleted:
         raise NotFoundError("PO not found")
@@ -2056,33 +1992,27 @@ async def delete_po(
         )
     except Exception:
         raise NotFoundError("PO not found")
-    obj = await db.get(PurchaseOrder, id)
 
-    if not obj or obj.is_deleted:
-        raise HTTPException(status_code=404, detail="PO not found")
-
-    if current_user.role != UserRole.ADMIN.value and obj.project_id not in (
+    if current_user.role != UserRole.ADMIN.value and _po.project_id not in (
         current_user.allowed_projects or []
     ):
         raise HTTPException(status_code=403, detail="Access denied")
 
-    if obj.status in ["PENDING", "APPROVED"]:
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot delete a Purchase Order that is pending or approved.",
-        )
-
-    obj.is_deleted = True
-
+    res = await delete_purchase_order(
+        db=db,
+        po_id=id,
+        user_id=current_user.id,
+        company_id=current_user.company_id,
+    )
     await db.commit()
     if redis:
         await bump_cache_version(redis, VERSION_KEY)
         await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
     return MessageResponse(
-        success=True,
-        message="Purchase order deleted successfully",
-        resource_id=id,
+        success=res["success"],
+        message=res["message"],
+        resource_id=res["resource_id"],
     )
 
 
