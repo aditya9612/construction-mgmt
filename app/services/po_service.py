@@ -10,7 +10,7 @@ from app.models.material import PurchaseOrder, Material, Supplier
 from app.models.purchase_order import PurchaseOrderItem
 from app.models.project import Project
 from app.models.company import Company
-from app.models.master_data import MaterialMaster
+from app.models.master_data import MaterialMaster, Unit
 from app.services.sequence_service import allocate_material_code
 from app.services.notification_service import create_notification, notify_company_stakeholders
 from app.utils.helpers import AppError, NotFoundError
@@ -76,15 +76,77 @@ async def create_purchase_order(
     if not po_number:
         po_number = await generate_po_number(db)
 
-    # 4. Calculate totals & single-item backward compatibility fields
+    # 4. Atomic Validation of all items before persistence
     total_po_amount = Decimal("0.00")
     total_po_quantity = Decimal("0.000")
+    validated_items = []
 
-    first_item = items[0]
-    first_material_id = first_item.get("material_id")
-    first_material_name = first_item.get("material_name", "")
-    first_rate = Decimal(str(first_item.get("rate", "0.00")))
+    for item_data in items:
+        qty = Decimal(str(item_data.get("quantity", "0.000")))
+        rate = Decimal(str(item_data.get("rate", "0.00")))
+        if qty <= Decimal("0.000") or rate <= Decimal("0.00"):
+            raise AppError(status_code=400, message="Item quantity and rate must be greater than zero")
+        item_total = (qty * rate).quantize(Decimal("0.01"))
 
+        total_po_quantity += qty
+        total_po_amount += item_total
+
+        mat_master_id = item_data.get("material_master_id")
+        mat_id = item_data.get("material_id")
+
+        if not mat_master_id and not mat_id:
+            raise AppError(status_code=400, message="A valid material_master_id is required for every line item")
+
+        if mat_id:
+            mat_record = await db.get(Material, mat_id)
+            if not mat_record or mat_record.is_deleted:
+                raise NotFoundError(f"Material with ID {mat_id} not found")
+            if project_id and mat_record.project_id != project_id:
+                raise AppError(status_code=400, message=f"Material {mat_id} does not belong to Project {project_id}")
+            if mat_record.supplier_id != supplier_id:
+                raise AppError(status_code=400, message=f"Material {mat_id} does not belong to Supplier {supplier_id}")
+            if not mat_master_id:
+                if not mat_record.material_master_id:
+                    raise AppError(status_code=400, message=f"Material {mat_id} has no linked Material Master record")
+                mat_master_id = mat_record.material_master_id
+            elif mat_record.material_master_id and mat_record.material_master_id != mat_master_id:
+                raise AppError(
+                    status_code=400,
+                    message=f"Material {mat_id} master ID {mat_record.material_master_id} does not match specified material_master_id {mat_master_id}"
+                )
+
+        mat_master = await db.get(MaterialMaster, mat_master_id)
+        if not mat_master:
+            raise NotFoundError(f"Material Master with ID {mat_master_id} not found")
+        if not mat_master.is_active:
+            raise AppError(status_code=400, message=f"Material Master '{mat_master.name}' is inactive")
+        if mat_master.company_id is not None and mat_master.company_id != effective_company_id:
+            raise AppError(status_code=403, message="Forbidden: Material Master belongs to a different company")
+
+        req_mat_name = item_data.get("material_name")
+        if req_mat_name and req_mat_name.strip() and req_mat_name.strip().lower() != mat_master.name.strip().lower():
+            raise AppError(
+                status_code=400,
+                message=f"Material name '{req_mat_name}' conflicts with Material Master name '{mat_master.name}'"
+            )
+
+        unit_name = item_data.get("unit")
+        if not unit_name and mat_master.unit_id:
+            unit_obj = await db.get(Unit, mat_master.unit_id)
+            if unit_obj:
+                unit_name = unit_obj.name
+
+        validated_items.append({
+            "mat_master_id": mat_master.id,
+            "mat_id": mat_id,
+            "mat_name": mat_master.name,
+            "qty": qty,
+            "rate": rate,
+            "item_total": item_total,
+            "unit": unit_name,
+        })
+
+    first_item = validated_items[0]
     po = PurchaseOrder(
         company_id=effective_company_id,
         po_number=po_number,
@@ -93,53 +155,29 @@ async def create_purchase_order(
         project_id=project_id,
         boq_item_id=boq_item_id,
         status="CREATED",
-        material_id=first_material_id,
-        material_name=first_material_name,
-        rate=first_rate,
-        quantity=Decimal("0.000"),
-        total_amount=Decimal("0.00"),
+        material_id=first_item["mat_id"],
+        material_name=first_item["mat_name"],
+        rate=first_item["rate"],
+        quantity=total_po_quantity,
+        total_amount=total_po_amount,
     )
     db.add(po)
     await db.flush()
 
-    for item_data in items:
-        qty = Decimal(str(item_data.get("quantity", "0.000")))
-        rate = Decimal(str(item_data.get("rate", "0.00")))
-        item_total = (qty * rate).quantize(Decimal("0.01"))
-
-        total_po_quantity += qty
-        total_po_amount += item_total
-
-        mat_master_id = item_data.get("material_master_id")
-        mat_id = item_data.get("material_id")
-        if mat_id and not mat_master_id:
-            mat_record = await db.get(Material, mat_id)
-            if mat_record and mat_record.material_master_id:
-                mat_master_id = mat_record.material_master_id
-
-        if not mat_master_id and item_data.get("material_name"):
-            clean_name = str(item_data["material_name"]).strip()
-            mat_master_stmt = select(MaterialMaster.id).where(MaterialMaster.name == clean_name).limit(1)
-            matched_master_id = (await db.execute(mat_master_stmt)).scalar_one_or_none()
-            if matched_master_id:
-                mat_master_id = matched_master_id
-
+    for v_item in validated_items:
         po_item = PurchaseOrderItem(
             purchase_order_id=po.id,
-            material_master_id=mat_master_id,
-            material_id=mat_id,
-            material_name=item_data.get("material_name", "Material"),
-            quantity=qty,
+            material_master_id=v_item["mat_master_id"],
+            material_id=v_item["mat_id"],
+            material_name=v_item["mat_name"],
+            quantity=v_item["qty"],
             received_quantity=Decimal("0.000"),
-            rate=rate,
-            total_amount=item_total,
-            unit=item_data.get("unit"),
+            rate=v_item["rate"],
+            total_amount=v_item["item_total"],
+            unit=v_item["unit"],
             status="PENDING",
         )
         db.add(po_item)
-
-    po.quantity = total_po_quantity
-    po.total_amount = total_po_amount
 
     await notify_company_stakeholders(
         db=db,

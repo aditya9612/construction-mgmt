@@ -139,7 +139,9 @@ async def create_goods_receipt_note(
 
     grn_cumulative_qty: Dict[int, Decimal] = {}
     for item_data in items:
-        qty = Decimal(str(item_data["received_quantity"]))
+        qty = Decimal(str(item_data.get("received_quantity", "0.000")))
+        if qty <= Decimal("0.000"):
+            raise AppError(status_code=400, message="Received quantity must be greater than zero")
         mat_master_id = item_data.get("material_master_id")
         mat_id = item_data.get("material_id")
         po_item_id = item_data.get("po_item_id")
@@ -152,8 +154,19 @@ async def create_goods_receipt_note(
                         message=f"PO item {po_item_id} does not belong to Purchase Order {purchase_order_id}.",
                     )
                 po_item = po_items_by_id[po_item_id]
-                # Material Identity Consistency Check (R2)
-                if po_item.material_master_id is not None and mat_master_id is not None and po_item.material_master_id != mat_master_id:
+
+                # Mandatory NULL handling: Historical/unmapped PO items without Material Master
+                if po_item.material_master_id is None:
+                    raise AppError(
+                        status_code=400,
+                        message=(
+                            f"PO item {po_item_id} has no valid Material Master mapping. "
+                            f"Inward receipt is blocked pending authorized catalog mapping."
+                        ),
+                    )
+
+                # Material Identity Consistency Check
+                if mat_master_id is not None and po_item.material_master_id != mat_master_id:
                     raise AppError(
                         status_code=400,
                         message=(
@@ -169,17 +182,29 @@ async def create_goods_receipt_note(
                             f"does not match PO item {po_item_id} material {po_item.material_id}."
                         ),
                     )
+
+                # Authoritative identity from PO item
+                mat_master_id = po_item.material_master_id
+                item_data["material_master_id"] = mat_master_id
+                if po_item.material_id is not None:
+                    item_data["material_id"] = po_item.material_id
             else:
-                # po_item_id is omitted: attempt unambiguous auto-resolution (R1)
+                # po_item_id is omitted: attempt unambiguous auto-resolution by material_master_id
+                if not mat_master_id:
+                    raise AppError(
+                        status_code=400,
+                        message="material_master_id is required to resolve PO line item.",
+                    )
                 matching_candidates = [
                     it for it in po_items_by_id.values()
-                    if (it.material_master_id is not None and mat_master_id is not None and it.material_master_id == mat_master_id)
-                    or (it.material_id is not None and mat_id is not None and it.material_id == mat_id)
+                    if it.material_master_id is not None and it.material_master_id == mat_master_id
                 ]
                 if len(matching_candidates) == 1:
                     po_item = matching_candidates[0]
                     po_item_id = po_item.id
                     item_data["po_item_id"] = po_item_id
+                    if po_item.material_id is not None:
+                        item_data["material_id"] = po_item.material_id
                 elif len(matching_candidates) > 1:
                     raise AppError(
                         status_code=400,
@@ -197,7 +222,7 @@ async def create_goods_receipt_note(
                         ),
                     )
 
-            # Cumulative over-receipt check (R7)
+            # Cumulative over-receipt check
             remaining_allowed = (po_item.quantity or Decimal("0.000")) - (po_item.received_quantity or Decimal("0.000"))
             grn_cumulative_qty[po_item_id] = grn_cumulative_qty.get(po_item_id, Decimal("0.000")) + qty
             if grn_cumulative_qty[po_item_id] > remaining_allowed:
@@ -214,6 +239,17 @@ async def create_goods_receipt_note(
                     status_code=400,
                     message=f"PO item {po_item_id} specified but no Purchase Order is linked to this GRN.",
                 )
+            if not mat_master_id:
+                raise AppError(status_code=400, message="material_master_id is required for direct inward items.")
+
+        # Master record existence and tenant validation
+        mat_master = await db.get(MaterialMaster, mat_master_id)
+        if not mat_master:
+            raise NotFoundError(f"Material Master with ID {mat_master_id} not found")
+        if not mat_master.is_active:
+            raise AppError(status_code=400, message=f"Material Master '{mat_master.name}' is inactive")
+        if mat_master.company_id is not None and mat_master.company_id != company_id:
+            raise AppError(status_code=403, message="Forbidden: Material Master belongs to a different company")
 
     grn_number = await generate_grn_number(db)
 
@@ -302,6 +338,9 @@ async def inspect_and_post_grn(
         accepted_qty = Decimal(str(qc_data["accepted_quantity"]))
         rejected_qty = Decimal(str(qc_data["rejected_quantity"]))
 
+        if accepted_qty < Decimal("0.000") or rejected_qty < Decimal("0.000"):
+            raise AppError(status_code=400, message="Accepted and rejected quantities cannot be negative")
+
         if (accepted_qty + rejected_qty) != grn_item.received_quantity:
             raise AppError(
                 status_code=400,
@@ -310,6 +349,31 @@ async def inspect_and_post_grn(
                     f"must equal received quantity ({grn_item.received_quantity}) for item {grn_item.id}"
                 ),
             )
+
+        # Validate MaterialMaster authoritatively
+        mat_master = await db.get(MaterialMaster, grn_item.material_master_id)
+        if not mat_master:
+            raise NotFoundError(f"Material Master with ID {grn_item.material_master_id} not found")
+        if not mat_master.is_active:
+            raise AppError(status_code=400, message=f"Material Master '{mat_master.name}' is inactive")
+        if mat_master.company_id is not None and mat_master.company_id != grn.company_id:
+            raise AppError(status_code=403, message="Forbidden: Material Master belongs to a different company")
+
+        # Validate linked PO item if present
+        if grn_item.po_item_id:
+            po_item = await db.get(PurchaseOrderItem, grn_item.po_item_id)
+            if not po_item or po_item.is_deleted:
+                raise NotFoundError(f"Linked Purchase Order item {grn_item.po_item_id} not found")
+            if po_item.material_master_id is None:
+                raise AppError(status_code=400, message=f"PO item {po_item.id} has no valid Material Master mapping")
+            if po_item.material_master_id != grn_item.material_master_id:
+                raise AppError(
+                    status_code=400,
+                    message=(
+                        f"Material mismatch: GRN item material master {grn_item.material_master_id} "
+                        f"does not match PO item {po_item.id} material master {po_item.material_master_id}."
+                    ),
+                )
 
         grn_item.accepted_quantity = accepted_qty
         grn_item.rejected_quantity = rejected_qty
@@ -333,20 +397,14 @@ async def inspect_and_post_grn(
         material = (await db.execute(stmt_mat)).scalar_one_or_none()
 
         if not material:
-            # Look up material master details
-            mat_master = await db.get(MaterialMaster, grn_item.material_master_id)
-            mat_name = mat_master.name if mat_master else f"Material {grn_item.material_master_id}"
-            cat = mat_master.category if mat_master and hasattr(mat_master, "category") and mat_master.category else "General"
-            unit_id = mat_master.unit_id if mat_master and hasattr(mat_master, "unit_id") and mat_master.unit_id else 1
-
             material_code = await allocate_material_code(db, prefix="MAT", padding=4)
             material = Material(
                 material_code=material_code,
                 project_id=grn.project_id,
                 material_master_id=grn_item.material_master_id,
-                material_name=mat_name,
-                category=cat,
-                unit_id=unit_id,
+                material_name=mat_master.name,
+                category=mat_master.category or "General",
+                unit_id=mat_master.unit_id,
                 supplier_id=grn.supplier_id,
                 rate_type=RateType.FIXED,
                 purchase_rate=grn_item.unit_rate,

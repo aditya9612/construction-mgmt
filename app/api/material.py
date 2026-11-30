@@ -1811,7 +1811,7 @@ async def create_po(
         raise HTTPException(403, "Access denied")
 
     material = await db.get(Material, payload.material_id)
-    if not material:
+    if not material or material.is_deleted:
         raise HTTPException(404, "Material not found")
 
     if material.supplier_id != payload.supplier_id:
@@ -1819,6 +1819,22 @@ async def create_po(
 
     if material.project_id != payload.project_id:
         raise HTTPException(400, "Material does not belong to project")
+
+    if not material.material_master_id:
+        raise HTTPException(400, "Project material has no linked Material Master record")
+
+    mat_master = await db.get(MaterialMaster, material.material_master_id)
+    if not mat_master or not mat_master.is_active:
+        raise HTTPException(400, "Linked Material Master record is invalid or inactive")
+
+    if mat_master.company_id is not None and mat_master.company_id != effective_company_id:
+        raise HTTPException(403, "Forbidden: Material Master belongs to a different company")
+
+    unit_name = None
+    if mat_master.unit_id:
+        unit_obj = await db.get(Unit, mat_master.unit_id)
+        if unit_obj:
+            unit_name = unit_obj.name
 
     total_amount = payload.quantity * payload.rate
     po_num = f"PO-{datetime.utcnow().strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
@@ -1830,7 +1846,7 @@ async def create_po(
         boq_item_id=payload.boq_item_id,
         project_id=payload.project_id,
         material_id=payload.material_id,
-        material_name=material.material_name,
+        material_name=mat_master.name,
         quantity=payload.quantity,
         rate=payload.rate,
         total_amount=total_amount,
@@ -1843,13 +1859,14 @@ async def create_po(
     # Synchronize line item in purchase_order_items for workflow & report consistency
     po_item = PurchaseOrderItem(
         purchase_order_id=po.id,
-        material_master_id=material.material_master_id or 1,
+        material_master_id=mat_master.id,
         material_id=material.id,
-        material_name=material.material_name,
+        material_name=mat_master.name,
         quantity=payload.quantity,
         received_quantity=Decimal("0.000"),
         rate=payload.rate,
         total_amount=total_amount,
+        unit=unit_name,
         status="PENDING",
     )
     db.add(po_item)

@@ -1,7 +1,7 @@
 from datetime import datetime, date
 from decimal import Decimal
 from typing import List, Optional, Any
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 # ================= PURCHASE ORDER SCHEMAS =================
@@ -9,10 +9,16 @@ from pydantic import BaseModel, ConfigDict, Field
 class PurchaseOrderItemCreate(BaseModel):
     material_master_id: Optional[int] = None
     material_id: Optional[int] = None
-    material_name: str
-    quantity: Decimal
-    rate: Decimal
+    material_name: Optional[str] = None
+    quantity: Decimal = Field(..., gt=Decimal("0.000"))
+    rate: Decimal = Field(..., gt=Decimal("0.00"))
     unit: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_material_specified(self):
+        if self.material_master_id is None and self.material_id is None:
+            raise ValueError("Either material_master_id or material_id must be provided for every PO item.")
+        return self
 
 
 class PurchaseOrderItemOut(BaseModel):
