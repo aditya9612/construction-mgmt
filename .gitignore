@@ -148,3 +148,5 @@ temp/
 # Uploads (user files)
 uploads/
 media/
+# Local tests - do not push to GitHub
+/tests/
