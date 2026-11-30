@@ -117,10 +117,13 @@ async def create_goods_receipt_note(
             raise NotFoundError(f"Purchase Order {purchase_order_id} not found")
         if po.company_id is not None and po.company_id != company_id:
             raise AppError(status_code=403, message="Forbidden: Purchase Order belongs to a different company")
-        if po.status in ("CANCELLED", "REJECTED", "RECEIVED"):
+        if po.status not in ("APPROVED", "PARTIALLY_RECEIVED"):
             raise AppError(
                 status_code=400,
-                message=f"Cannot create GRN for Purchase Order in status '{po.status}'.",
+                message=(
+                    f"Cannot create GRN for Purchase Order in status '{po.status}'. "
+                    f"Purchase Order must be APPROVED before receiving goods."
+                ),
             )
         if not po.is_company_wide and po.project_id is not None and po.project_id != project_id:
             raise AppError(
