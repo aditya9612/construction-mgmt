@@ -486,81 +486,216 @@ async def import_accounts(
     current_user: User = Depends(require_roles(ACCOUNTANT_WRITE_ROLES)),
     db: AsyncSession = Depends(get_db_session)
 ):
-    import csv
-    from app.core.enums import AccountType
-    from sqlalchemy import select
-
-    content = await file.read()
-    text = content.decode('utf-8')
-    lines = text.splitlines()
-    
-    valid = 0
-    errors = []
-    
-    reader = csv.reader(lines)
     try:
-        next(reader)
-    except StopIteration:
-        pass
+        import csv
+        from app.core.enums import AccountType
+        from sqlalchemy import select
 
-    rows_data = []
-    codes_to_check = set()
-    for i, parts in enumerate(reader, start=2):
-        rows_data.append((i, parts))
-        if parts and any(parts) and len(parts) >= 3:
-            codes_to_check.add(parts[1].strip())
-            
-    existing_codes = set()
-    if codes_to_check:
-        existing_accounts = await db.scalars(select(Account.code).where(Account.code.in_(codes_to_check), Account.company_id == current_user.company_id))
-        existing_codes = set(existing_accounts.all())
+        if file.filename and not file.filename.lower().endswith(".csv"):
+            raise HTTPException(
+                status_code=400,
+                detail="Only CSV files are supported."
+            )
 
-    for i, parts in rows_data:
-        if not parts or not any(parts):
-            continue
-        if len(parts) < 3:
-            errors.append(f"Line {i}: Invalid format")
-            continue
-            
-        name = parts[0].strip()
-        code = parts[1].strip()
-        type_str = parts[2].strip()
-        parent_id_str = parts[3].strip() if len(parts) > 3 else None
+        content = await file.read()
+        if not content or not content.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded file is empty."
+            )
+
+        # Validated encoding decoding (UTF-8 BOM via utf-8-sig, UTF-8, and strictly validated cp1252)
+        text = None
+        for enc in ("utf-8-sig", "utf-8"):
+            try:
+                text = content.decode(enc)
+                break
+            except UnicodeDecodeError:
+                pass
+
+        if text is None:
+            try:
+                candidate = content.decode("cp1252")
+                if "\x00" not in candidate:
+                    text = candidate
+            except (UnicodeDecodeError, Exception):
+                pass
+
+        if text is None or "\x00" in text:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid file encoding or binary content. Please upload a valid UTF-8 encoded CSV file."
+            )
+
+        lines = text.splitlines()
+        if not lines:
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded file is empty."
+            )
+
+        valid = 0
+        errors = []
 
         try:
-            acc_type = AccountType(type_str.lower())
-        except ValueError:
-            errors.append(f"Line {i}: Invalid account type '{type_str}'")
-            continue
-            
-        if code in existing_codes:
-            errors.append(f"Line {i}: Account with code '{code}' already exists")
-            continue
-            
-        existing_codes.add(code)
-            
-        parent_id = None
-        if parent_id_str:
-            try:
-                parent_id = int(parent_id_str)
-            except ValueError:
-                errors.append(f"Line {i}: Invalid parent ID '{parent_id_str}'")
+            reader = csv.reader(lines)
+            header = next(reader, None)
+        except Exception:
+            raise HTTPException(
+                status_code=400,
+                detail="Malformed CSV file structure."
+            )
+
+        if header is None:
+            return {
+                "valid_records": 0,
+                "errors": ["File contains no header row or data."],
+                "message": "Import failed due to errors"
+            }
+
+        # Detect header mapping if headers exist
+        name_idx = 0
+        code_idx = 1
+        type_idx = 2
+        parent_idx = 3
+
+        header_clean = [h.strip().lower().lstrip("\ufeff") for h in header]
+        if "account code" in header_clean and "account name" in header_clean:
+            code_idx = header_clean.index("account code")
+            name_idx = header_clean.index("account name")
+            type_idx = header_clean.index("type") if "type" in header_clean else 2
+            parent_idx = header_clean.index("parent account") if "parent account" in header_clean else (header_clean.index("parent_id") if "parent_id" in header_clean else 3)
+        elif "name" in header_clean and "code" in header_clean:
+            name_idx = header_clean.index("name")
+            code_idx = header_clean.index("code")
+            type_idx = header_clean.index("type") if "type" in header_clean else 2
+            parent_idx = header_clean.index("parent_id") if "parent_id" in header_clean else (header_clean.index("parentid") if "parentid" in header_clean else 3)
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Missing required CSV columns. Required headers: 'Account Name', 'Account Code', 'Type'."
+            )
+
+        rows_data = []
+        codes_to_check = set()
+        for i, parts in enumerate(reader, start=2):
+            if not parts or not any(p.strip() for p in parts):
+                continue
+            rows_data.append((i, parts))
+            req_len = max(name_idx, code_idx, type_idx) + 1
+            if len(parts) >= req_len:
+                code_val = parts[code_idx].strip()
+                if code_val:
+                    codes_to_check.add(code_val)
+
+        if not rows_data:
+            return {
+                "valid_records": 0,
+                "errors": ["No account records found in CSV file."],
+                "message": "Import failed due to errors"
+            }
+
+        existing_codes = set()
+        if codes_to_check:
+            existing_accounts = await db.scalars(
+                select(Account.code).where(
+                    Account.code.in_(codes_to_check),
+                    Account.company_id == current_user.company_id
+                )
+            )
+            existing_codes = set(existing_accounts.all())
+
+        seen_file_codes = set()
+        accounts_to_create = []
+
+        for i, parts in rows_data:
+            req_len = max(name_idx, code_idx, type_idx) + 1
+            if len(parts) < req_len:
+                errors.append(f"Line {i}: Missing required columns")
                 continue
 
-        acc = Account(name=name, code=code, type=acc_type, parent_id=parent_id, company_id=current_user.company_id)
-        db.add(acc)
-        valid += 1
-            
-    if valid > 0 and len(errors) == 0:
-        await db.commit()
-    else:
-        await db.rollback()
-        
-    return {
-        "valid_records": valid if len(errors) == 0 else 0,
-        "errors": errors,
-        "message": "Import successful" if len(errors) == 0 else "Import failed due to errors"
-    }
+            name = parts[name_idx].strip()
+            code = parts[code_idx].strip()
+            type_str = parts[type_idx].strip()
+            parent_id_str = parts[parent_idx].strip() if len(parts) > parent_idx and parts[parent_idx].strip() else None
+
+            if not name:
+                errors.append(f"Line {i}: Account name cannot be empty")
+                continue
+            if not code:
+                errors.append(f"Line {i}: Account code cannot be empty")
+                continue
+
+            type_clean = type_str.lower()
+            if type_clean == "revenue":
+                type_clean = "income"
+
+            try:
+                acc_type = AccountType(type_clean)
+            except ValueError:
+                allowed = ", ".join([t.value.title() for t in AccountType])
+                errors.append(f"Line {i}: Invalid account type '{type_str}'. Allowed types: {allowed}")
+                continue
+
+            if code in existing_codes:
+                errors.append(f"Line {i}: Account with code '{code}' already exists in company")
+                continue
+
+            if code in seen_file_codes:
+                errors.append(f"Line {i}: Duplicate account code '{code}' within uploaded file")
+                continue
+
+            seen_file_codes.add(code)
+
+            parent_id = None
+            if parent_id_str:
+                try:
+                    parent_id = int(parent_id_str)
+                except ValueError:
+                    errors.append(f"Line {i}: Invalid parent ID '{parent_id_str}'")
+                    continue
+
+            acc = Account(
+                name=name,
+                code=code,
+                type=acc_type,
+                parent_id=parent_id,
+                company_id=current_user.company_id
+            )
+            accounts_to_create.append(acc)
+            valid += 1
+
+        if valid > 0 and len(errors) == 0:
+            db.add_all(accounts_to_create)
+            try:
+                await db.commit()
+            except Exception as commit_err:
+                await db.rollback()
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Import failed during database commit: {str(commit_err)}"
+                )
+        else:
+            await db.rollback()
+
+        if errors:
+            raise HTTPException(
+                status_code=400,
+                detail="; ".join(errors)
+            )
+
+        return {
+            "valid_records": valid,
+            "errors": [],
+            "message": "Import successful"
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"IMPORT_DEBUG_ERROR: {type(exc).__name__}: {str(exc)}"
+        )
 
 @router.get("/accounts/{id}", response_model=AccountDetailOut)
 async def get_account_detail(

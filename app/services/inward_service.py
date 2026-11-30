@@ -25,6 +25,7 @@ from app.models.master_data import MaterialMaster
 from app.core.enums import TransactionType, RateType
 from app.services.sequence_service import allocate_material_code
 from app.services.notification_service import create_notification, notify_company_stakeholders
+from app.services.po_service import recalculate_po_status
 from app.utils.helpers import AppError, NotFoundError, resolve_min_stock_threshold
 
 
@@ -136,24 +137,82 @@ async def create_goods_receipt_note(
             message="Direct Inward (GRN without Purchase Order) requires mandatory justification remarks.",
         )
 
+    grn_cumulative_qty: Dict[int, Decimal] = {}
     for item_data in items:
         qty = Decimal(str(item_data["received_quantity"]))
+        mat_master_id = item_data.get("material_master_id")
+        mat_id = item_data.get("material_id")
         po_item_id = item_data.get("po_item_id")
-        if po_item_id is not None:
-            if purchase_order_id is None or po_item_id not in po_items_by_id:
-                raise AppError(
-                    status_code=400,
-                    message=f"PO item {po_item_id} does not belong to Purchase Order {purchase_order_id}.",
-                )
-            po_item = po_items_by_id[po_item_id]
+
+        if purchase_order_id is not None:
+            if po_item_id is not None:
+                if po_item_id not in po_items_by_id:
+                    raise AppError(
+                        status_code=400,
+                        message=f"PO item {po_item_id} does not belong to Purchase Order {purchase_order_id}.",
+                    )
+                po_item = po_items_by_id[po_item_id]
+                # Material Identity Consistency Check (R2)
+                if po_item.material_master_id is not None and mat_master_id is not None and po_item.material_master_id != mat_master_id:
+                    raise AppError(
+                        status_code=400,
+                        message=(
+                            f"Material master mismatch: GRN item material master {mat_master_id} "
+                            f"does not match PO item {po_item_id} material master {po_item.material_master_id}."
+                        ),
+                    )
+                if po_item.material_id is not None and mat_id is not None and po_item.material_id != mat_id:
+                    raise AppError(
+                        status_code=400,
+                        message=(
+                            f"Material mismatch: GRN item material {mat_id} "
+                            f"does not match PO item {po_item_id} material {po_item.material_id}."
+                        ),
+                    )
+            else:
+                # po_item_id is omitted: attempt unambiguous auto-resolution (R1)
+                matching_candidates = [
+                    it for it in po_items_by_id.values()
+                    if (it.material_master_id is not None and mat_master_id is not None and it.material_master_id == mat_master_id)
+                    or (it.material_id is not None and mat_id is not None and it.material_id == mat_id)
+                ]
+                if len(matching_candidates) == 1:
+                    po_item = matching_candidates[0]
+                    po_item_id = po_item.id
+                    item_data["po_item_id"] = po_item_id
+                elif len(matching_candidates) > 1:
+                    raise AppError(
+                        status_code=400,
+                        message=(
+                            f"Ambiguous PO item mapping: multiple line items in Purchase Order {purchase_order_id} "
+                            f"match material master {mat_master_id}. Please specify 'po_item_id' explicitly."
+                        ),
+                    )
+                else:
+                    raise AppError(
+                        status_code=400,
+                        message=(
+                            f"PO item reference missing and no matching PO item found for material master {mat_master_id} "
+                            f"in Purchase Order {purchase_order_id}. Please specify a valid 'po_item_id'."
+                        ),
+                    )
+
+            # Cumulative over-receipt check (R7)
             remaining_allowed = (po_item.quantity or Decimal("0.000")) - (po_item.received_quantity or Decimal("0.000"))
-            if qty > remaining_allowed:
+            grn_cumulative_qty[po_item_id] = grn_cumulative_qty.get(po_item_id, Decimal("0.000")) + qty
+            if grn_cumulative_qty[po_item_id] > remaining_allowed:
                 raise AppError(
                     status_code=400,
                     message=(
-                        f"Over-receipt rejected for '{po_item.material_name}': received {qty} "
+                        f"Over-receipt rejected for '{po_item.material_name}': received {grn_cumulative_qty[po_item_id]} "
                         f"exceeds remaining pending PO quantity {remaining_allowed}."
                     ),
+                )
+        else:
+            if po_item_id is not None:
+                raise AppError(
+                    status_code=400,
+                    message=f"PO item {po_item_id} specified but no Purchase Order is linked to this GRN.",
                 )
 
     grn_number = await generate_grn_number(db)
@@ -360,11 +419,14 @@ async def inspect_and_post_grn(
         if grn_item.po_item_id:
             po_item = await db.get(PurchaseOrderItem, grn_item.po_item_id)
             if po_item:
-                po_item.received_quantity += accepted_qty
-                if po_item.received_quantity >= po_item.quantity:
+                if accepted_qty > Decimal("0.000"):
+                    po_item.received_quantity = (po_item.received_quantity or Decimal("0.000")) + accepted_qty
+                if (po_item.received_quantity or Decimal("0.000")) >= po_item.quantity:
                     po_item.status = "RECEIVED"
-                else:
+                elif (po_item.received_quantity or Decimal("0.000")) > Decimal("0.000"):
                     po_item.status = "PARTIALLY_RECEIVED"
+                else:
+                    po_item.status = "PENDING"
 
         # 5. Financial Audit Ledger and MaterialTransaction
         mat_tx = MaterialTransaction(
@@ -385,7 +447,7 @@ async def inspect_and_post_grn(
         )
         db.add(ledger_entry)
 
-    # 6. Check PurchaseOrder status if linked
+    # 6. Authoritative PurchaseOrder status recalculation
     if grn.purchase_order_id:
         po_stmt = (
             select(PurchaseOrder)
@@ -394,9 +456,8 @@ async def inspect_and_post_grn(
             .with_for_update()
         )
         po = (await db.execute(po_stmt)).scalar_one_or_none()
-        if po and po.items:
-            all_received = all(item.received_quantity >= item.quantity for item in po.items)
-            po.status = "RECEIVED" if all_received else "PARTIALLY_RECEIVED"
+        if po:
+            po.status = recalculate_po_status(po)
 
     grn.status = "POSTED"
     grn.verified_by_id = user_id

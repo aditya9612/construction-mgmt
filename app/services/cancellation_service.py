@@ -28,6 +28,7 @@ from app.models.inventory import (
 from app.models.daily_stock import DailyStockReconciliation
 from app.models.purchase_order import PurchaseOrderItem
 from app.core.enums import TransactionType
+from app.services.po_service import recalculate_po_status
 from app.utils.helpers import AppError, NotFoundError
 
 
@@ -407,13 +408,7 @@ async def verify_and_execute_cancellation(
                 )
                 po_parent = (await db.execute(po_parent_stmt)).scalar_one_or_none()
                 if po_parent and po_parent.status != "CANCELLED":
-                    active_items = [it for it in (po_parent.items or []) if not it.is_deleted]
-                    if all((it.received_quantity or Decimal("0.000")) <= Decimal("0.000") for it in active_items):
-                        po_parent.status = "APPROVED" if po_parent.approved_by_id else "CREATED"
-                    elif active_items and all((it.received_quantity or Decimal("0.000")) >= it.quantity for it in active_items):
-                        po_parent.status = "RECEIVED"
-                    else:
-                        po_parent.status = "PARTIALLY_RECEIVED"
+                    po_parent.status = recalculate_po_status(po_parent)
 
     elif req.document_type == "MIN":
         issue_stmt = (

@@ -411,16 +411,78 @@ def generate_chart(rows, path):
 
 
 from decimal import Decimal
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 
-async def calculate_best_supplier_for_material(db, material) -> Dict[str, Any]:
+async def calculate_best_supplier_for_material(
+    db, material, company_id: Optional[int] = None
+) -> Dict[str, Any]:
     from sqlalchemy import select, or_
     from app.models.material import Supplier, PurchaseOrder, Material
+    from app.models.project import Project
 
-    stmt = select(Supplier).where(Supplier.is_deleted == False)
-    res = await db.execute(stmt)
-    suppliers = res.scalars().all()
+    if not company_id:
+        if hasattr(material, "project") and getattr(material.project, "company_id", None):
+            company_id = material.project.company_id
+        elif material.project_id:
+            proj = await db.scalar(select(Project.company_id).where(Project.id == material.project_id))
+            company_id = proj
+
+    candidate_ids = set()
+    if material.supplier_id:
+        candidate_ids.add(material.supplier_id)
+
+    supp_where = [Supplier.is_deleted == False]
+    if company_id:
+        supp_where.append(Supplier.company_id == company_id)
+
+    # Find suppliers who previously fulfilled POs for this material in this company
+    po_supp_stmt = (
+        select(PurchaseOrder.supplier_id)
+        .where(
+            PurchaseOrder.company_id == company_id if company_id else True,
+            PurchaseOrder.is_deleted == False,
+            or_(
+                PurchaseOrder.material_id == material.id,
+                PurchaseOrder.material_name.ilike(f"%{material.material_name}%") if material.material_name else False,
+            ),
+        )
+        .limit(10)
+    )
+    po_supp_res = await db.scalars(po_supp_stmt)
+    candidate_ids.update(po_supp_res.all())
+
+    # Find suppliers who supply materials with matching master_id in this company
+    if getattr(material, "material_master_id", None):
+        mat_supp_stmt = (
+            select(Material.supplier_id)
+            .join(Project, Project.id == Material.project_id)
+            .where(
+                Project.company_id == company_id if company_id else True,
+                Material.is_deleted == False,
+                Material.material_master_id == material.material_master_id,
+            )
+            .limit(10)
+        )
+        mat_supp_res = await db.scalars(mat_supp_stmt)
+        candidate_ids.update(mat_supp_res.all())
+
+    candidate_ids.discard(None)
+
+    # If fewer than 5 candidate suppliers, pick top active suppliers in this company
+    if len(candidate_ids) < 5:
+        addl_stmt = select(Supplier.id).where(*supp_where).limit(10)
+        addl_res = await db.scalars(addl_stmt)
+        candidate_ids.update(addl_res.all())
+
+    candidate_ids.discard(None)
+
+    if not candidate_ids:
+        suppliers_stmt = select(Supplier).where(*supp_where).limit(10)
+        suppliers = (await db.scalars(suppliers_stmt)).all()
+    else:
+        suppliers_stmt = select(Supplier).where(Supplier.id.in_(candidate_ids), *supp_where)
+        suppliers = (await db.scalars(suppliers_stmt)).all()
 
     if not suppliers:
         return {
@@ -433,12 +495,13 @@ async def calculate_best_supplier_for_material(db, material) -> Dict[str, Any]:
         }
 
     supplier_ids = [s.id for s in suppliers]
+    po_where = [PurchaseOrder.supplier_id.in_(supplier_ids), PurchaseOrder.is_deleted == False]
+    if company_id:
+        po_where.append(PurchaseOrder.company_id == company_id)
+
     all_pos_stmt = (
         select(PurchaseOrder)
-        .where(
-            PurchaseOrder.supplier_id.in_(supplier_ids),
-            PurchaseOrder.is_deleted == False,
-        )
+        .where(*po_where)
         .order_by(PurchaseOrder.id.desc())
     )
     all_pos_res = await db.execute(all_pos_stmt)
@@ -451,6 +514,10 @@ async def calculate_best_supplier_for_material(db, material) -> Dict[str, Any]:
     supp_mats_stmt = select(Material).where(
         Material.supplier_id.in_(supplier_ids), Material.is_deleted == False
     )
+    if company_id:
+        supp_mats_stmt = supp_mats_stmt.join(Project, Project.id == Material.project_id).where(
+            Project.company_id == company_id
+        )
     supp_mats_res = await db.execute(supp_mats_stmt)
     supp_mats = supp_mats_res.scalars().all()
     mats_by_supplier = {}
@@ -586,7 +653,9 @@ async def calculate_best_supplier_for_material(db, material) -> Dict[str, Any]:
     return supplier_evals[0]
 
 
-async def generate_supplier_recommendations(db, project_id: int) -> Dict[str, Any]:
+async def generate_supplier_recommendations(
+    db, project_id: int, rec_data: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
     from sqlalchemy import select
     from app.models.material import Material
     from app.models.project import Project
@@ -594,6 +663,20 @@ async def generate_supplier_recommendations(db, project_id: int) -> Dict[str, An
     project = await db.scalar(select(Project).where(Project.id == project_id))
     if not project:
         raise NotFoundError(f"Project with id {project_id} not found")
+
+    if rec_data and "recommendations" in rec_data:
+        supplier_recs = [
+            {
+                "material_id": item["material_id"],
+                "material_name": item["material_name"],
+                "recommended_supplier": item.get("recommended_supplier"),
+            }
+            for item in rec_data["recommendations"]
+        ]
+        return {
+            "project_id": project_id,
+            "supplier_recommendations": supplier_recs,
+        }
 
     materials = (
         (
@@ -609,7 +692,9 @@ async def generate_supplier_recommendations(db, project_id: int) -> Dict[str, An
 
     supplier_recs = []
     for mat in materials:
-        best_supp = await calculate_best_supplier_for_material(db, mat)
+        best_supp = await calculate_best_supplier_for_material(
+            db, mat, company_id=project.company_id
+        )
         supplier_recs.append(
             {
                 "material_id": mat.id,
@@ -705,7 +790,9 @@ async def generate_material_recommendations(
         total_estimated_budget += estimated_cost
 
         # Calculate AI Best Supplier Recommendation (FEATURE 1)
-        best_supplier = await calculate_best_supplier_for_material(db, mat)
+        best_supplier = await calculate_best_supplier_for_material(
+            db, mat, company_id=project.company_id
+        )
 
         recommendations.append(
             {
@@ -745,7 +832,9 @@ async def generate_material_recommendations(
     }
 
 
-async def generate_procurement_summary(db, project_id: int) -> Dict[str, Any]:
+async def generate_procurement_summary(
+    db, project_id: int, rec_data: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
     from sqlalchemy import select
     from app.models.project import Project
 
@@ -753,7 +842,8 @@ async def generate_procurement_summary(db, project_id: int) -> Dict[str, Any]:
     if not project:
         raise NotFoundError(f"Project with id {project_id} not found")
 
-    rec_data = await generate_material_recommendations(db, project_id, target_days=30)
+    if not rec_data:
+        rec_data = await generate_material_recommendations(db, project_id, target_days=30)
     recommendations = rec_data.get("recommendations", [])
     summary = rec_data.get("summary", {})
 
@@ -1697,7 +1787,25 @@ async def create_po(
     if payload.quantity <= 0 or payload.rate <= 0:
         raise HTTPException(400, "Quantity and rate must be greater than 0")
 
-    if current_user.role != UserRole.ADMIN.value and payload.project_id not in (
+    project = await db.get(Project, payload.project_id)
+    if not project:
+        raise NotFoundError("Project not found")
+    if project.company_id is None:
+        raise HTTPException(400, "Project must belong to a company")
+
+    if not getattr(current_user, "is_super_admin", False):
+        if current_user.company_id is not None and project.company_id != current_user.company_id:
+            raise HTTPException(403, "Forbidden: Project belongs to another company")
+
+    effective_company_id = project.company_id
+
+    supplier = await db.get(Supplier, payload.supplier_id)
+    if not supplier:
+        raise NotFoundError("Supplier not found")
+    if supplier.company_id is not None and supplier.company_id != effective_company_id:
+        raise HTTPException(403, "Forbidden: Supplier belongs to a different company")
+
+    if current_user.role != UserRole.ADMIN.value and not getattr(current_user, "is_super_admin", False) and payload.project_id not in (
         current_user.allowed_projects or []
     ):
         raise HTTPException(403, "Access denied")
@@ -1717,7 +1825,7 @@ async def create_po(
 
     po = PurchaseOrder(
         po_number=po_num,
-        company_id=getattr(current_user, "company_id", 1) or 1,
+        company_id=effective_company_id,
         supplier_id=payload.supplier_id,
         boq_item_id=payload.boq_item_id,
         project_id=payload.project_id,
@@ -5968,9 +6076,11 @@ async def download_procurement_report_pdf(
 
     rec_data = await generate_material_recommendations(db=db, project_id=project_id)
     supplier_rec_data = await generate_supplier_recommendations(
-        db=db, project_id=project_id
+        db=db, project_id=project_id, rec_data=rec_data
     )
-    ai_summary = await generate_procurement_summary(db=db, project_id=project_id)
+    ai_summary = await generate_procurement_summary(
+        db=db, project_id=project_id, rec_data=rec_data
+    )
     consumption_summary = await get_material_consumption_trend(
         db=db, project_id=project_id, days=30
     )

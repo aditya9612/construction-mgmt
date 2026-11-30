@@ -20,10 +20,15 @@ from app.utils.helpers import NotFoundError
 router = APIRouter(prefix="/purchase-orders", tags=["Purchase Orders Workflow"])
 
 
-def _enforce_company_isolation(current_user: User, target_company_id: Optional[int]) -> int:
+def _enforce_company_isolation(current_user: User, target_company_id: Optional[int]) -> Optional[int]:
     """Area F: Strict Tenant Isolation Gatekeeper."""
     if getattr(current_user, "is_super_admin", False):
-        return target_company_id or current_user.company_id or 1
+        return target_company_id or current_user.company_id
+    if not current_user.company_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: User is not associated with any company",
+        )
     if target_company_id is not None and current_user.company_id != target_company_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -40,6 +45,11 @@ async def create_po_endpoint(
 ):
     """Creates a multi-item Purchase Order with single-item backward compatibility."""
     eff_comp = _enforce_company_isolation(current_user, payload.company_id)
+    if payload.is_company_wide and not eff_comp:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Tenant company_id is required for company-wide Purchase Orders",
+        )
     items_dicts = [item.model_dump() for item in payload.items]
     po = await create_purchase_order(
         db=db,

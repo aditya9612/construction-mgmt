@@ -32,7 +32,7 @@ class PurchaseOrderItemOut(BaseModel):
 
 
 class PurchaseOrderCreate(BaseModel):
-    company_id: int
+    company_id: Optional[int] = None
     supplier_id: int
     project_id: Optional[int] = None
     is_company_wide: bool = False
