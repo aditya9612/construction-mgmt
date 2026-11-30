@@ -150,3 +150,6 @@ uploads/
 media/
 # Local tests - do not push to GitHub
 /tests/
+
+# Local scratch files - do not push to GitHub
+/scratch/
