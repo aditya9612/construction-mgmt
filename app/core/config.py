@@ -44,6 +44,12 @@ class Settings(BaseSettings):
     SUPER_ADMIN_UPI_ID: str = "9960106127@ybl"
     SUPER_ADMIN_PAYEE_NAME: str = "InfraPilot"
 
+    # ================= DEFAULT SUPER ADMIN BOOTSTRAP =================
+    DEFAULT_SUPER_ADMIN_EMAIL: str = "superadmin@infrapilot.in"
+    DEFAULT_SUPER_ADMIN_PASSWORD: str = "SuperAdmin@1234"
+    DEFAULT_SUPER_ADMIN_NAME: str = "Super Administrator"
+    DEFAULT_SUPER_ADMIN_MOBILE: str = "9960106127"
+
     # ================= BILLING RECONCILIATION WORKER =================
     BILLING_RECONCILIATION_ENABLED: bool = False
     BILLING_RECONCILIATION_INTERVAL_MINUTES: int = 60

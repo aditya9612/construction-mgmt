@@ -22,6 +22,7 @@ from fastapi import (
 )
 from fastapi import Path as ApiPath
 from fastapi.responses import FileResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from openpyxl import Workbook
 from pydantic import BaseModel
@@ -1204,7 +1205,7 @@ async def export_client_payments_excel(
             )
 
         output = BytesIO()
-        workbook.save(output)
+        await run_in_threadpool(workbook.save, output)
         output.seek(0)
 
         filename = (
@@ -1472,7 +1473,7 @@ async def export_client_payments_pdf(
             Paragraph("This is a system generated report.", styles["Italic"])
         )
 
-        doc.build(content)
+        await run_in_threadpool(doc.build, content)
         buffer.seek(0)
     except Exception:
         logger.exception("Unable to generate client payments PDF export.")

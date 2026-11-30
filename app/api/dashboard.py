@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta
 from dateutil.relativedelta import relativedelta
 import io
 from typing import Optional, List, Dict, Any
+from starlette.concurrency import run_in_threadpool
 from app.core.config import settings
 
 from app.core.enums import (
@@ -1848,7 +1849,7 @@ async def export_master_projects_pdf(
     )
 
     elements.append(table)
-    doc.build(elements)
+    await run_in_threadpool(doc.build, elements)
 
     buffer.seek(0)
     return StreamingResponse(

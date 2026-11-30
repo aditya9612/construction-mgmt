@@ -129,6 +129,10 @@ async def lifespan(app: FastAPI):
             settings.APP_PORT,
         )
 
+    # Automatically ensure default super admin exists
+    from app.db.init_db import ensure_default_super_admin
+    await ensure_default_super_admin()
+
     recon_worker = None
     recon_task = None
     if settings.BILLING_RECONCILIATION_ENABLED:

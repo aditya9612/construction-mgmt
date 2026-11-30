@@ -6,6 +6,7 @@ from app.models.final_measurement import FinalMeasurement
 import os
 from datetime import datetime
 from typing import Optional, Sequence
+from starlette.concurrency import run_in_threadpool
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
@@ -575,7 +576,7 @@ async def export_projects_excel(
     ]
     eb.add_data_sheet("Portfolio", headers, rows, title="Company Portfolio")
 
-    stream = eb.build()
+    stream = await run_in_threadpool(eb.build)
 
     return StreamingResponse(
         stream,
@@ -656,7 +657,7 @@ async def export_projects_pdf(
     ]
     b.add_section_table("PROJECT LIST", headers, rows)
 
-    stream = b.build()
+    stream = await run_in_threadpool(b.build)
 
     return StreamingResponse(
         stream,
@@ -728,7 +729,7 @@ async def export_audit_excel(
         )
     eb.add_data_sheet("Audit Log", headers, rows, title="Audit Log")
 
-    stream = eb.build()
+    stream = await run_in_threadpool(eb.build)
 
     return StreamingResponse(
         stream,
@@ -1108,7 +1109,7 @@ async def project_financial_health_report(
         ]
         eb.add_data_sheet("Cashflow", cf_headers, cf_rows, currency_cols=[4], title="Pending Payments & Cashflow Position")
 
-        stream = eb.build()
+        stream = await run_in_threadpool(eb.build)
         return StreamingResponse(
             stream,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1316,7 +1317,7 @@ async def export_assets_excel(
     eb.build_summary_sheet()
     eb.add_data_sheet("Fixed Asset Register", headers, rows, currency_cols=[5, 7, 8])
 
-    stream = eb.build()
+    stream = await run_in_threadpool(eb.build)
 
     return StreamingResponse(
         stream,
@@ -1533,7 +1534,7 @@ async def export_issues_excel(
     eb.build_summary_sheet()
     eb.add_data_sheet("Site Issue Log", headers, rows)
 
-    stream = eb.build()
+    stream = await run_in_threadpool(eb.build)
 
     return StreamingResponse(
         stream,
@@ -1767,7 +1768,7 @@ async def export_finance_excel(
     eb.build_summary_sheet()
     eb.add_data_sheet("Financial Ledger", headers, rows)
 
-    stream = eb.build()
+    stream = await run_in_threadpool(eb.build)
 
     return StreamingResponse(
         stream,
@@ -2038,7 +2039,7 @@ async def export_profit_loss_excel(
     eb.build_summary_sheet()
     eb.add_data_sheet("Profit and Loss", headers, rows)
 
-    stream = eb.build()
+    stream = await run_in_threadpool(eb.build)
 
     return StreamingResponse(
         stream,
@@ -2389,7 +2390,7 @@ async def export_labour_distribution_excel(
     eb.add_data_sheet("Distribution Summary", agg_headers, agg_rows)
     eb.add_data_sheet("Detailed Roster", det_headers, det_rows)
 
-    stream = eb.build()
+    stream = await run_in_threadpool(eb.build)
 
     return StreamingResponse(
         stream,
@@ -2590,7 +2591,7 @@ async def export_material_excel(
     eb.build_summary_sheet()
     eb.add_data_sheet("Materials", headers, rows, currency_cols=[7, 8])
 
-    stream = eb.build()
+    stream = await run_in_threadpool(eb.build)
 
     return StreamingResponse(
         stream,
@@ -2721,7 +2722,7 @@ async def client_report_download(
         "DAILY SITE REPORTS", headers, rows, empty_text="No data available"
     )
 
-    stream = b.build()
+    stream = await run_in_threadpool(b.build)
 
     return StreamingResponse(
         stream,
@@ -3529,7 +3530,7 @@ async def export_project_report_excel(
     ]
     eb.add_data_sheet("Daily Reports", headers, rows)
 
-    stream = eb.build()
+    stream = await run_in_threadpool(eb.build)
 
     return StreamingResponse(
         stream,

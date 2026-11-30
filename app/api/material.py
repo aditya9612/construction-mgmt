@@ -5329,7 +5329,8 @@ async def export_pdf(
             tempfile.gettempdir(), f"material_report_{uuid.uuid4()}.pdf"
         )
         try:
-            _build_pdf(
+            await run_in_threadpool(
+                _build_pdf,
                 file_path=file_path,
                 rows=rows,
                 project_name=project_name,
@@ -5399,7 +5400,7 @@ async def export_excel(
         if not rows:
             raise HTTPException(status_code=404, detail="No material data found")
 
-        file_path = _build_excel(project, rows)
+        file_path = await run_in_threadpool(_build_excel, project, rows)
 
         return FileResponse(
             path=file_path,

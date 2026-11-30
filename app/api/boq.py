@@ -1,6 +1,7 @@
 from decimal import Decimal
 from typing import Optional
 from openpyxl import Workbook
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 import tempfile
 import csv
@@ -370,7 +371,7 @@ async def download_boq_template(
         dv.add("E2:E1000")
 
     file = tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx")
-    wb.save(file.name)
+    await run_in_threadpool(wb.save, file.name)
     return FileResponse(file.name, filename="BOQ_Template.xlsx")
 
 
@@ -393,7 +394,7 @@ async def import_boq_excel(
     await assert_project_access_masked(db, project_id=parent.project_id, current_user=current_user)
 
     content = await file.read()
-    wb = openpyxl.load_workbook(filename=BytesIO(content), data_only=True)
+    wb = await run_in_threadpool(openpyxl.load_workbook, filename=BytesIO(content), data_only=True)
     ws = wb["BOQ Entry"] if "BOQ Entry" in wb.sheetnames else wb.active
 
     from app.models.master_data import ActivityType
@@ -1389,7 +1390,7 @@ async def export_boq_pdf(
     company_settings = await db.scalar(select(CompanySettings).where(CompanySettings.company_id == project.company_id))
     company_name = company_settings.company_name if company_settings and company_settings.company_name else "Construction Company"
 
-    file_path = await _generate_boq_pdf(base, list(rows), project, current_user, company_name)
+    file_path = await run_in_threadpool(_generate_boq_pdf, base, list(rows), project, current_user, company_name)
     return FileResponse(file_path, filename=f"BOQ_{project.business_id}_v{base.version_no}.pdf")
 
 
@@ -1896,7 +1897,7 @@ async def _generate_boq_excel(base: BOQ, rows: list[BOQ], project: Project, user
 # ==============================================================================
 # ENTERPRISE BOQ PDF EXPORT
 # ==============================================================================
-async def _generate_boq_pdf(base: BOQ, rows: list[BOQ], project: Project, user: User, company_name: str) -> str:
+def _generate_boq_pdf(base: BOQ, rows: list[BOQ], project: Project, user: User, company_name: str) -> str:
     file = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
     doc = SimpleDocTemplate(file.name, pagesize=landscape(A4), rightMargin=30, leftMargin=30, topMargin=30, bottomMargin=18)
 
