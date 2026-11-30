@@ -147,7 +147,12 @@ async def clear_otp_lockout(redis: Optional[Redis], mobile: str) -> None:
         logger.warning(f"clear_otp_lockout Redis outage: {exc}")
 
 
-async def record_failed_otp_attempt(redis: Optional[Redis], mobile: str, max_attempts: int = 6, lock_minutes: int = 5) -> bool:
+async def record_failed_otp_attempt(
+    redis: Optional[Redis],
+    mobile: str,
+    max_attempts: int = 6,
+    lock_minutes: Optional[int] = None,
+) -> bool:
     """
     Atomically increment the failed attempt counter.
     Returns True if the account has just been locked as a result of this failure.
@@ -155,6 +160,7 @@ async def record_failed_otp_attempt(redis: Optional[Redis], mobile: str, max_att
     if redis is None:
         return False
 
+    lock_minutes = lock_minutes if lock_minutes is not None else getattr(settings, "OTP_LOCKOUT_MINUTES", 20)
     mobile_norm = _normalize_mobile(mobile)
     fail_key = f"{OTP_FAIL_PREFIX}{mobile_norm}"
     lock_key = f"{OTP_LOCK_PREFIX}{mobile_norm}"

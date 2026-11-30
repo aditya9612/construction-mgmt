@@ -29,6 +29,7 @@ class Settings(BaseSettings):
 
     OTP_LENGTH: int = 6
     OTP_EXPIRE_SECONDS: int = 300
+    OTP_LOCKOUT_MINUTES: int = 20
     OTP_PROVIDER: str = "mock"  # mock | twilio
 
     TWILIO_ACCOUNT_SID: str = ""

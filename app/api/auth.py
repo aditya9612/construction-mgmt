@@ -105,7 +105,8 @@ async def login(
 
     if await is_otp_locked(redis, mobile):
         logger.warning(f"OTP login attempted while locked mobile={mobile}")
-        raise AppError(status_code=401, message="Account temporarily locked due to too many failed attempts. Please try again after 5 minutes.")
+        lockout_mins = getattr(settings, "OTP_LOCKOUT_MINUTES", 20)
+        raise AppError(status_code=401, message=f"Account temporarily locked due to too many failed attempts. Please try again after {lockout_mins} minutes.")
 
     try:
         if not await check_otp_rate_limit(redis, mobile):
@@ -168,7 +169,8 @@ async def verify_otp(
     try:
         if await is_otp_locked(redis, mobile):
             logger.warning(f"OTP verification attempted while locked mobile={mobile}")
-            raise AppError(status_code=401, message="Account temporarily locked due to too many failed attempts. Please try again after 5 minutes.")
+            lockout_mins = getattr(settings, "OTP_LOCKOUT_MINUTES", 20)
+            raise AppError(status_code=401, message=f"Account temporarily locked due to too many failed attempts. Please try again after {lockout_mins} minutes.")
 
         if not await verify_otp_service(redis, mobile, payload.otp):
             logger.warning(f"Invalid OTP attempt mobile={mobile}")
