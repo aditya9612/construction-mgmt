@@ -89,6 +89,13 @@ async def create_work_order(
         if not is_sa and contractor.company_id != current_user.company_id:
             raise NotFoundError("Contractor not found")
 
+    # Validate BOQ item linkage (optional)
+    if payload.boq_id:
+        from app.models.boq import BOQ
+        boq_item = await db.get(BOQ, payload.boq_id)
+        if not boq_item or boq_item.project_id != project.id:
+            raise NotFoundError("BOQ item not found for this project")
+
     await assert_project_access(
         db,
         project_id=payload.project_id,
@@ -222,6 +229,15 @@ async def update_work_order(
 
         if not is_sa and contractor.company_id != current_user.company_id:
             raise NotFoundError("Contractor not found")
+
+    # ==========================
+    # BOQ Item Validation
+    # ==========================
+    if "boq_id" in data and data["boq_id"] is not None:
+        from app.models.boq import BOQ
+        boq_item = await db.get(BOQ, data["boq_id"])
+        if not boq_item or boq_item.project_id != obj.project_id:
+            raise NotFoundError("BOQ item not found for this project")
 
     # ==========================
     # Update Fields

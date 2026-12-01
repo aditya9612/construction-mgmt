@@ -68,6 +68,7 @@ async def create_po_endpoint(
         project_id=payload.project_id,
         is_company_wide=payload.is_company_wide,
         boq_item_id=payload.boq_item_id,
+        site_request_id=payload.site_request_id,
         po_number=payload.po_number,
     )
     return po

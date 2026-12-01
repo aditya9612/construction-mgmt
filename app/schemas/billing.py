@@ -34,7 +34,36 @@ class RABillBase(BaseModel):
 
 
 class RABillCreate(RABillBase):
-    pass
+    auto_deduct_materials: bool = False
+
+
+class WorkOrderAutoRABillRequest(BaseModel):
+    bill_number: Optional[str] = None
+    bill_date: Optional[date] = None
+    quantity: Optional[Decimal] = None
+    gst_percent: Decimal = Decimal("0")
+    auto_deduct_materials: bool = True
+    extra_deductions: Decimal = Decimal("0")
+    work_description: Optional[str] = None
+
+    @field_validator("quantity")
+    @classmethod
+    def optional_positive_validator(cls, v):
+        if v is None:
+            return v
+        return validate_positive_required(v)
+
+    @field_validator("gst_percent", "extra_deductions")
+    @classmethod
+    def non_negative_validator(cls, v):
+        return validate_non_negative(v)
+
+    @field_validator("bill_date")
+    @classmethod
+    def optional_bill_date_validator(cls, v):
+        if v is None:
+            return v
+        return validate_bill_date(v)
 
 
 class RABillUpdate(BaseModel):

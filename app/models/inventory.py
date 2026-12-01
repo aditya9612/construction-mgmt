@@ -285,6 +285,11 @@ class MaterialIssue(Base, TimestampMixin):
         ForeignKey("contractors.id"),
         nullable=True,
     )
+    work_order_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("work_orders.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     boq_item_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("boq_items.id"),
         nullable=True,
@@ -303,6 +308,7 @@ class MaterialIssue(Base, TimestampMixin):
     material_master = relationship("MaterialMaster", lazy="selectin")
     material = relationship("Material", lazy="selectin")
     contractor = relationship("Contractor", lazy="selectin")
+    work_order = relationship("WorkOrder", lazy="selectin")
     created_by = relationship("User", foreign_keys=[created_by_id], lazy="selectin")
 
     allocations = relationship(

@@ -10087,8 +10087,30 @@ async def create_request(
     current_user: User = Depends(require_permission("site_requests.create")),
     db: AsyncSession = Depends(get_db_session),
 ):
-    await _get_scoped_project(db, payload.project_id, current_user, load_relations=False)
+    project = await _get_scoped_project(db, payload.project_id, current_user, load_relations=False)
     data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
+
+    if payload.material_master_id is not None:
+        from app.models.master_data import MaterialMaster, Unit
+        mm = await db.get(MaterialMaster, payload.material_master_id)
+        if not mm or not mm.is_active:
+            raise ValidationError(f"Material Master {payload.material_master_id} not found or inactive")
+        if mm.company_id is not None and mm.company_id != project.company_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: Material Master belongs to a different company",
+            )
+        if not data.get("unit") and mm.unit_id:
+            unit_obj = await db.get(Unit, mm.unit_id)
+            if unit_obj:
+                data["unit"] = unit_obj.name
+
+    if payload.boq_item_id is not None:
+        from app.models.boq import BOQ
+        boq_item = await db.get(BOQ, payload.boq_item_id)
+        if not boq_item or boq_item.project_id != project.id:
+            raise ValidationError(f"BOQ Item {payload.boq_item_id} not found for this project")
+
     obj = m.SiteRequest(
         **data,
         requested_by=current_user.id,
@@ -10123,6 +10145,8 @@ async def approve_request(
     db: AsyncSession = Depends(get_db_session),
 ):
     obj = await _get_scoped_site_request(db, id, current_user, for_update=True)
+    if obj.status != "Pending":
+        raise ValidationError(f"Cannot approve request in status '{obj.status}'")
     obj.status = "Approved"
     obj.approved_by = current_user.id
 
@@ -10137,11 +10161,65 @@ async def reject_request(
     db: AsyncSession = Depends(get_db_session),
 ):
     obj = await _get_scoped_site_request(db, id, current_user, for_update=True)
+    if obj.status != "Pending":
+        raise ValidationError(f"Cannot reject request in status '{obj.status}'")
     obj.status = "Rejected"
     obj.approved_by = current_user.id
 
     await db.commit()
     return {"message": "Rejected"}
+
+
+@site_request_router.post("/{id}/convert-to-po")
+async def convert_site_request_to_po(
+    id: int,
+    payload: s.SiteRequestConvertToPO,
+    current_user: User = Depends(require_permission("po.create")),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """
+    Converts an Approved Material Site Request (Indent) into a formal Purchase Order.
+    Automatically links project_id, boq_item_id, material_master_id, and enforces
+    BOQ budget and BOM quantity limits.
+    """
+    from app.schemas.inventory_workflow import PurchaseOrderOut
+    from app.services.po_service import create_purchase_order
+
+    obj = await _get_scoped_site_request(db, id, current_user, for_update=True)
+    if obj.status != "Approved":
+        raise ValidationError(
+            f"Only 'Approved' site requests can be converted to a Purchase Order (current status: '{obj.status}')."
+        )
+    if obj.material_master_id is None:
+        raise ValidationError(
+            "Site Request must have a linked 'material_master_id' to be converted into a Purchase Order."
+        )
+
+    project = await db.get(m.Project, obj.project_id)
+    qty = payload.quantity if payload.quantity is not None else Decimal(str(obj.quantity or 0))
+    if qty <= Decimal("0.000"):
+        raise ValidationError("Purchase Order quantity must be greater than zero")
+
+    po = await create_purchase_order(
+        db=db,
+        company_id=project.company_id if project else current_user.company_id,
+        user_id=current_user.id,
+        supplier_id=payload.supplier_id,
+        items=[
+            {
+                "material_master_id": obj.material_master_id,
+                "quantity": qty,
+                "rate": payload.rate,
+                "unit": obj.unit,
+            }
+        ],
+        project_id=obj.project_id,
+        is_company_wide=False,
+        boq_item_id=obj.boq_item_id,
+        site_request_id=obj.id,
+        po_number=payload.po_number,
+    )
+    return PurchaseOrderOut.model_validate(po)
 
 
 router.include_router(milestones_router)

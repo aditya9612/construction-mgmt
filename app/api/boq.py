@@ -25,11 +25,17 @@ from app.core.dependencies import (
 from app.db.session import get_db_session
 from app.middlewares.rate_limiter import default_rate_limiter_dependency
 from app.utils.common import assert_project_access
-from app.models.boq import BOQ, BOQAudit, BOQGroup
+from app.models.boq import BOQ, BOQAudit, BOQGroup, BOQMaterialEstimate
 from app.models.settings import CompanySettings
-from app.models.master_data import ActivityType
+from app.models.master_data import ActivityType, MaterialMaster, Unit
 from app.models.project import Project, Task
 from app.models.user import User, UserRole
+from app.models.quotation import (
+    QuotationMaster,
+    QuotationItem,
+    QuotationMaterial,
+    QuotationStatus,
+)
 from app.schemas.base import PaginatedResponse, PaginationMeta
 from app.schemas.boq import (
     BOQCreate,
@@ -39,8 +45,21 @@ from app.schemas.boq import (
     BOQBulkCreate,
     BOQImportResponse,
     BOQImportError,
+    CompositeBOQCreate,
+    CompositeBOQResponse,
+    CompositeBOQItemOut,
+    BOQMaterialEstimateUpsert,
+    BOQMaterialEstimateOut,
+    BOQYieldMaterialRow,
+    BOQYieldAnalysisOut,
 )
-from app.utils.helpers import InvalidStateError, NotFoundError, ValidationError, PermissionDeniedError
+from app.utils.helpers import (
+    InvalidStateError,
+    NotFoundError,
+    ValidationError,
+    PermissionDeniedError,
+    AppError,
+)
 from app.core.logger import logger
 from app.models.boq import BOQAudit
 
@@ -142,6 +161,99 @@ async def _get_boq_or_404(
     return obj, project
 
 
+async def _upsert_boq_material_estimate(
+    db: AsyncSession,
+    *,
+    boq_item: BOQ,
+    company_id: Optional[int],
+    material_master_id: int,
+    quantity_per_unit: Optional[Decimal],
+    total_estimated_quantity: Optional[Decimal],
+    unit_name: Optional[str],
+    estimated_rate: Decimal,
+    notes: Optional[str],
+) -> BOQMaterialEstimate:
+    """Validate MaterialMaster ownership and upsert a per-BOQ-item BOM row."""
+    mm = await db.get(MaterialMaster, material_master_id)
+    if not mm or not mm.is_active:
+        raise NotFoundError(f"Active Material Master {material_master_id} not found")
+    if mm.company_id is not None and company_id is not None and mm.company_id != company_id:
+        raise PermissionDeniedError("Material Master belongs to a different company")
+
+    boq_qty = Decimal(str(boq_item.quantity or 0))
+    if quantity_per_unit is not None and quantity_per_unit > Decimal("0"):
+        q_per_unit = Decimal(str(quantity_per_unit)).quantize(Decimal("0.0001"))
+        total_est = (
+            Decimal(str(total_estimated_quantity)).quantize(Decimal("0.001"))
+            if total_estimated_quantity is not None and total_estimated_quantity > Decimal("0")
+            else (q_per_unit * boq_qty).quantize(Decimal("0.001"))
+        )
+    elif total_estimated_quantity is not None and total_estimated_quantity > Decimal("0"):
+        total_est = Decimal(str(total_estimated_quantity)).quantize(Decimal("0.001"))
+        q_per_unit = (
+            (total_est / boq_qty).quantize(Decimal("0.0001"))
+            if boq_qty > Decimal("0")
+            else Decimal("0.0000")
+        )
+    else:
+        raise AppError(
+            status_code=400,
+            message="Either quantity_per_unit (> 0) or total_estimated_quantity (> 0) is required for BOM item.",
+        )
+
+    resolved_unit = unit_name
+    if not resolved_unit and mm.unit_id:
+        u = await db.get(Unit, mm.unit_id)
+        if u:
+            resolved_unit = u.name
+
+    est_rate = Decimal(str(estimated_rate or 0)).quantize(Decimal("0.01"))
+    est_amt = (total_est * est_rate).quantize(Decimal("0.01"))
+
+    existing = await db.scalar(
+        select(BOQMaterialEstimate).where(
+            BOQMaterialEstimate.boq_item_id == boq_item.id,
+            BOQMaterialEstimate.material_master_id == material_master_id,
+        )
+    )
+    if existing:
+        existing.quantity_per_unit = q_per_unit
+        existing.total_estimated_quantity = total_est
+        existing.unit = resolved_unit
+        existing.estimated_rate = est_rate
+        existing.estimated_amount = est_amt
+        existing.notes = notes
+        return existing
+
+    est = BOQMaterialEstimate(
+        boq_item_id=boq_item.id,
+        material_master_id=material_master_id,
+        quantity_per_unit=q_per_unit,
+        total_estimated_quantity=total_est,
+        unit=resolved_unit,
+        estimated_rate=est_rate,
+        estimated_amount=est_amt,
+        notes=notes,
+    )
+    db.add(est)
+    return est
+
+
+def _to_bom_out(est: BOQMaterialEstimate) -> BOQMaterialEstimateOut:
+    return BOQMaterialEstimateOut(
+        id=est.id,
+        boq_item_id=est.boq_item_id,
+        material_master_id=est.material_master_id,
+        material_name=est.material_master.name if est.material_master else None,
+        quantity_per_unit=est.quantity_per_unit,
+        total_estimated_quantity=est.total_estimated_quantity,
+        unit=est.unit,
+        estimated_rate=est.estimated_rate,
+        estimated_amount=est.estimated_amount,
+        notes=est.notes,
+    )
+
+
 # ------------------ 1. CREATE ------------------
 
 
@@ -220,6 +332,271 @@ async def create_boq(
 
     logger.info(f"BOQ created id={obj.id} project_id={payload.project_id}")
     return res
+
+
+# ------------------ COMPOSITE CREATE (BOQ + BOM) ------------------
+
+
+@router.post("/composite-create", response_model=CompositeBOQResponse)
+async def create_composite_boq(
+    payload: CompositeBOQCreate,
+    current_user: User = Depends(require_permission("boq.create")),
+    db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
+):
+    """
+    Composite API endpoint that takes a consolidated payload of BOQ work items
+    and their estimated required materials (BOM), saving them simultaneously into
+    boq_items (for progress & budget tracking) and quotation_materials (for client
+    quotation & future work order conversion).
+    """
+    if not payload.items:
+        raise AppError(status_code=400, message="At least one item is required in 'items'")
+
+    # 1. Resolve Project
+    project: Optional[Project] = None
+    if payload.project_id:
+        project = await assert_project_access_masked(db, project_id=payload.project_id, current_user=current_user)
+    elif payload.project_name:
+        query = select(Project).where(Project.project_name == payload.project_name.strip())
+        is_super = getattr(current_user, "is_super_admin", False) or getattr(current_user, "role", None) in ["Super Admin", "SuperAdmin"]
+        if not is_super and current_user.company_id is not None:
+            query = query.where(Project.company_id == current_user.company_id)
+        project = await db.scalar(query)
+        if not project:
+            raise NotFoundError(f"Project '{payload.project_name}' not found")
+        await assert_project_access_masked(db, project_id=project.id, current_user=current_user)
+    else:
+        raise AppError(status_code=400, message="Either 'project_id' or 'project_name' must be provided")
+
+    try:
+        # 2. Resolve / Create BOQGroup
+        group_name = (payload.boq_group_name or "Main BOQ").strip()
+        group = await db.scalar(
+            select(BOQGroup)
+            .where(
+                BOQGroup.project_id == project.id,
+                BOQGroup.name == group_name,
+            )
+            .order_by(BOQGroup.id.desc())
+        )
+        if not group:
+            group = BOQGroup(
+                project_id=project.id,
+                name=group_name,
+                current_version=1,
+                status="Draft",
+            )
+            db.add(group)
+            await db.flush()
+
+        # 3. Resolve / Create QuotationMaster
+        quotation = await db.scalar(
+            select(QuotationMaster)
+            .where(QuotationMaster.project_id == project.id)
+            .order_by(QuotationMaster.id.desc())
+        )
+        if not quotation:
+            from app.api.quotation import generate_quotation_no
+            quotation_no = await generate_quotation_no(db)
+
+            owner_name = payload.client_name
+            owner_mobile = "9999999999"
+            if not owner_name and project.owner_id:
+                owner = await db.get(Owner, project.owner_id)
+                if owner:
+                    owner_name = owner.owner_name
+                    owner_mobile = owner.mobile or "9999999999"
+            if not owner_name:
+                owner_name = "Client"
+
+            quotation = QuotationMaster(
+                quotation_no=quotation_no,
+                company_id=project.company_id,
+                project_id=project.id,
+                project_name=project.project_name,
+                project_type=str(project.type or "Commercial"),
+                client_name=owner_name,
+                mobile_number=owner_mobile,
+                status=QuotationStatus.DRAFT,
+                subtotal=Decimal("0.00"),
+                grand_total=Decimal("0.00"),
+            )
+            db.add(quotation)
+            await db.flush()
+
+        # 4. Fetch default ActivityType if items lack activity_type_id
+        default_activity = await db.scalar(
+            select(ActivityType)
+            .where(
+                (ActivityType.company_id == project.company_id) | (ActivityType.company_id == None),
+                ActivityType.is_active == True,
+            )
+            .order_by(ActivityType.id.asc())
+        )
+
+        created_item_summaries = []
+        total_boq_amount = Decimal("0.00")
+        total_materials_count = 0
+
+        for item in payload.items:
+            item_name = item.resolve_item_name()
+            quantity = Decimal(str(item.quantity or 1))
+            unit_cost = item.resolve_unit_cost()
+            item_total, variance = calculate_cost(quantity, unit_cost)
+            total_boq_amount += item_total
+
+            # Resolve activity details
+            act_id = item.activity_type_id
+            unit = item.unit or "unit"
+            category = item.category or "Civil"
+            if act_id:
+                act_obj = await db.get(ActivityType, act_id)
+                if act_obj:
+                    category = act_obj.category or category
+                    if act_obj.default_unit_id:
+                        from app.models.master_data import Unit
+                        unit_obj = await db.get(Unit, act_obj.default_unit_id)
+                        if unit_obj and not item.unit:
+                            unit = unit_obj.name
+            elif default_activity:
+                act_id = default_activity.id
+                if not item.category and default_activity.category:
+                    category = default_activity.category
+                if not item.unit and default_activity.default_unit:
+                    unit = default_activity.default_unit.name
+
+            # Create BOQ item
+            boq_item = BOQ(
+                project_id=project.id,
+                boq_group_id=group.id,
+                version_no=group.current_version,
+                is_latest=True,
+                item_name=item_name,
+                category=category,
+                description=item.description or item_name,
+                quantity=quantity,
+                unit=unit,
+                unit_cost=unit_cost,
+                total_cost=item_total,
+                actual_quantity=Decimal("0.000"),
+                actual_cost=Decimal("0.00"),
+                variance_cost=variance,
+                status="Active",
+                approval_status="Draft",
+                activity_type_id=act_id,
+            )
+            db.add(boq_item)
+            await db.flush()
+
+            # Create corresponding QuotationItem
+            q_item = QuotationItem(
+                quotation_id=quotation.id,
+                item_type=category,
+                title=item_name,
+                description=item.description or item_name,
+                unit=unit,
+                quantity=float(quantity),
+                rate=unit_cost,
+                amount=item_total,
+            )
+            db.add(q_item)
+
+            # Create QuotationMaterials & per-BOQ BOM estimates
+            for mat in item.materials:
+                est_qty = float(mat.estimated_qty or 1)
+                est_rate = mat.estimated_rate or Decimal("0.00")
+                est_amt = Decimal(str(est_qty)) * est_rate
+
+                q_material = QuotationMaterial(
+                    quotation_id=quotation.id,
+                    material_id=mat.material_id,
+                    material_name=mat.material_name,
+                    category=mat.category or category,
+                    unit=mat.unit or "Nos",
+                    estimated_quantity=est_qty,
+                    estimated_rate=est_rate,
+                    estimated_amount=est_amt,
+                    notes=mat.notes or f"Required for {item_name}",
+                )
+                db.add(q_material)
+                total_materials_count += 1
+
+                resolved_mm_id = mat.material_master_id
+                if resolved_mm_id is None and mat.material_name:
+                    mm_match = await db.scalar(
+                        select(MaterialMaster).where(
+                            func.lower(MaterialMaster.name) == mat.material_name.strip().lower(),
+                            (MaterialMaster.company_id == project.company_id) | (MaterialMaster.company_id == None),
+                            MaterialMaster.is_active == True,
+                        )
+                    )
+                    if mm_match:
+                        resolved_mm_id = mm_match.id
+
+                if resolved_mm_id is not None:
+                    await _upsert_boq_material_estimate(
+                        db=db,
+                        boq_item=boq_item,
+                        company_id=project.company_id,
+                        material_master_id=resolved_mm_id,
+                        quantity_per_unit=mat.quantity_per_unit,
+                        total_estimated_quantity=Decimal(str(est_qty)),
+                        unit_name=mat.unit,
+                        estimated_rate=est_rate,
+                        notes=mat.notes or f"Required for {item_name}",
+                    )
+
+            created_item_summaries.append(
+                CompositeBOQItemOut(
+                    id=boq_item.id,
+                    item_name=boq_item.item_name,
+                    category=boq_item.category,
+                    quantity=float(boq_item.quantity),
+                    unit=boq_item.unit,
+                    unit_cost=float(boq_item.unit_cost),
+                    total_cost=float(boq_item.total_cost),
+                    materials_count=len(item.materials),
+                )
+            )
+
+        # 5. Flush & Recalculate Quotation Totals
+        await db.flush()
+        await db.refresh(
+            quotation,
+            attribute_names=["items", "labour_items", "material_items", "extra_charge_items"],
+        )
+        from app.api.quotation import calculate_quotation_totals
+        calculate_quotation_totals(quotation)
+
+        await db.commit()
+
+        if redis:
+            try:
+                await bump_cache_version(redis, VERSION_KEY)
+                await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+            except Exception as exc:
+                logger.warning(f"Failed to bump BOQ cache version: {exc}")
+
+        return CompositeBOQResponse(
+            status="success",
+            message="BOQ items and Material estimates created successfully",
+            project_id=project.id,
+            project_name=project.project_name,
+            boq_group_id=group.id,
+            boq_group_name=group.name,
+            quotation_id=quotation.id,
+            quotation_no=quotation.quotation_no,
+            total_estimated_amount=float(total_boq_amount),
+            boq_items_count=len(created_item_summaries),
+            materials_count=total_materials_count,
+            items=created_item_summaries,
+        )
+
+    except Exception:
+        await db.rollback()
+        logger.exception("Composite BOQ creation failed")
+        raise
 
 
 # ------------------ 2. LIST ------------------
@@ -1598,6 +1975,199 @@ async def generate_tasks_from_boq(
             logger.warning(f"Failed to bump BOQ cache version on generate tasks: {exc}")
 
     return res
+
+
+# ==============================================================================
+# BOQ BILL OF MATERIALS (BOM) & YIELD ANALYSIS (GAP 5)
+# ==============================================================================
+
+
+@router.post("/{boq_id}/bom", response_model=list[BOQMaterialEstimateOut])
+async def upsert_boq_bom(
+    boq_id: int,
+    payload: BOQMaterialEstimateUpsert,
+    current_user: User = Depends(require_permission("boq.edit")),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """Add or update per-material BOM / Rate Analysis requirements for a BOQ item."""
+    boq, project = await _get_boq_or_404(db, boq_id=boq_id, current_user=current_user)
+    if not payload.items:
+        raise AppError(status_code=400, message="At least one BOM material item is required")
+
+    saved = []
+    for item in payload.items:
+        est = await _upsert_boq_material_estimate(
+            db=db,
+            boq_item=boq,
+            company_id=project.company_id,
+            material_master_id=item.material_master_id,
+            quantity_per_unit=item.quantity_per_unit,
+            total_estimated_quantity=item.total_estimated_quantity,
+            unit_name=item.unit,
+            estimated_rate=item.estimated_rate,
+            notes=item.notes,
+        )
+        saved.append(est)
+
+    await db.commit()
+    for est in saved:
+        await db.refresh(est)
+    return [_to_bom_out(est) for est in saved]
+
+
+@router.get("/{boq_id}/bom", response_model=list[BOQMaterialEstimateOut])
+async def get_boq_bom(
+    boq_id: int,
+    current_user: User = Depends(require_permission("boq.view")),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """List BOM material estimates configured for a BOQ item."""
+    await _get_boq_or_404(db, boq_id=boq_id, current_user=current_user)
+    rows = (
+        await db.execute(
+            select(BOQMaterialEstimate)
+            .where(BOQMaterialEstimate.boq_item_id == boq_id)
+            .order_by(BOQMaterialEstimate.id.asc())
+        )
+    ).scalars().all()
+    return [_to_bom_out(r) for r in rows]
+
+
+@router.get("/{boq_id}/yield-analysis", response_model=BOQYieldAnalysisOut)
+async def get_boq_yield_analysis(
+    boq_id: int,
+    current_user: User = Depends(require_permission("boq.view")),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """
+    Standard vs Actual Material Consumption (Yield / Wastage Analysis) for a BOQ item.
+    Compares theoretical consumption (based on BOM rate analysis x completed work quantity)
+    against actual site outward issues (MIN).
+    """
+    from app.models.inventory import MaterialIssue
+    from app.models.material import PurchaseOrder
+    from app.models.purchase_order import PurchaseOrderItem
+    from app.models.work_order import WorkOrder
+    from app.models.project import WorkActivity
+
+    boq, _ = await _get_boq_or_404(db, boq_id=boq_id, current_user=current_user)
+
+    wo_completed = await db.scalar(
+        select(func.coalesce(func.sum(WorkOrder.completed_quantity), Decimal("0.000"))).where(
+            WorkOrder.boq_id == boq_id
+        )
+    ) or Decimal("0.000")
+    act_completed = await db.scalar(
+        select(func.coalesce(func.sum(WorkActivity.total_completed), Decimal("0.000"))).where(
+            WorkActivity.boq_item_id == boq_id
+        )
+    ) or Decimal("0.000")
+    work_completed_qty = max(Decimal(str(wo_completed)), Decimal(str(act_completed)))
+
+    boq_qty = Decimal(str(boq.quantity or 0))
+    completion_pct = (
+        ((work_completed_qty / boq_qty) * Decimal("100.00")).quantize(Decimal("0.01"))
+        if boq_qty > Decimal("0")
+        else Decimal("0.00")
+    )
+
+    bom_rows = (
+        await db.execute(
+            select(BOQMaterialEstimate)
+            .where(BOQMaterialEstimate.boq_item_id == boq_id)
+            .order_by(BOQMaterialEstimate.id.asc())
+        )
+    ).scalars().all()
+
+    issued_rows = (
+        await db.execute(
+            select(
+                MaterialIssue.material_master_id,
+                func.coalesce(func.sum(MaterialIssue.quantity), Decimal("0.000")),
+            )
+            .where(
+                MaterialIssue.boq_item_id == boq_id,
+                MaterialIssue.status == "ISSUED",
+            )
+            .group_by(MaterialIssue.material_master_id)
+        )
+    ).all()
+    issued_by_master = {mm_id: Decimal(str(qty)) for mm_id, qty in issued_rows}
+
+    po_rows = (
+        await db.execute(
+            select(
+                PurchaseOrderItem.material_master_id,
+                func.coalesce(func.sum(PurchaseOrderItem.quantity), Decimal("0.000")),
+            )
+            .join(PurchaseOrder, PurchaseOrderItem.purchase_order_id == PurchaseOrder.id)
+            .where(
+                PurchaseOrder.boq_item_id == boq_id,
+                PurchaseOrder.status.notin_(["CANCELLED", "REJECTED"]),
+                PurchaseOrder.is_deleted == False,
+                PurchaseOrderItem.is_deleted == False,
+            )
+            .group_by(PurchaseOrderItem.material_master_id)
+        )
+    ).all()
+    po_by_master = {mm_id: Decimal(str(qty)) for mm_id, qty in po_rows if mm_id is not None}
+
+    material_analysis: list[BOQYieldMaterialRow] = []
+    bom_master_ids = set()
+
+    for est in bom_rows:
+        bom_master_ids.add(est.material_master_id)
+        q_per_unit = Decimal(str(est.quantity_per_unit or 0))
+        total_bom = Decimal(str(est.total_estimated_quantity or 0))
+
+        if q_per_unit > Decimal("0"):
+            theoretical_qty = (work_completed_qty * q_per_unit).quantize(Decimal("0.001"))
+        elif boq_qty > Decimal("0"):
+            theoretical_qty = ((work_completed_qty / boq_qty) * total_bom).quantize(Decimal("0.001"))
+        else:
+            theoretical_qty = Decimal("0.000")
+
+        actual_issued = issued_by_master.get(est.material_master_id, Decimal("0.000")).quantize(Decimal("0.001"))
+        po_ordered = po_by_master.get(est.material_master_id, Decimal("0.000")).quantize(Decimal("0.001"))
+        variance = (actual_issued - theoretical_qty).quantize(Decimal("0.001"))
+        row_status = "EXCESS_CONSUMPTION" if variance > Decimal("0.000") else "WITHIN_LIMIT"
+
+        material_analysis.append(
+            BOQYieldMaterialRow(
+                material_master_id=est.material_master_id,
+                material_name=est.material_master.name if est.material_master else f"Material #{est.material_master_id}",
+                unit=est.unit,
+                quantity_per_unit=q_per_unit,
+                total_bom_quantity=total_bom,
+                theoretical_expected_quantity=theoretical_qty,
+                actual_issued_quantity=actual_issued,
+                total_po_ordered_quantity=po_ordered,
+                variance_quantity=variance,
+                status=row_status,
+            )
+        )
+
+    unbudgeted = []
+    for mm_id, qty in issued_by_master.items():
+        if mm_id not in bom_master_ids:
+            mm = await db.get(MaterialMaster, mm_id)
+            unbudgeted.append(
+                {
+                    "material_master_id": mm_id,
+                    "material_name": mm.name if mm else f"Material #{mm_id}",
+                    "actual_issued_quantity": float(qty),
+                }
+            )
+
+    return BOQYieldAnalysisOut(
+        boq_item_id=boq.id,
+        item_name=boq.item_name,
+        boq_planned_quantity=boq_qty,
+        work_completed_quantity=work_completed_qty,
+        completion_percentage=completion_pct,
+        materials=material_analysis,
+        unbudgeted_issues=unbudgeted,
+    )
 
 
 # ==============================================================================

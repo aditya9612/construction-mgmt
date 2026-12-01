@@ -183,6 +183,7 @@ class SiteRequestStatus(str, Enum):
     PENDING = "Pending"
     APPROVED = "Approved"
     REJECTED = "Rejected"
+    CONVERTED = "Converted"
 
 
 class SiteRequestType(str, Enum):

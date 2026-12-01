@@ -96,6 +96,13 @@ class BOQ(Base, TimestampMixin):
         "BOQAudit", back_populates="boq", cascade="all, delete-orphan"
     )
 
+    material_estimates = relationship(
+        "BOQMaterialEstimate",
+        back_populates="boq_item",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+
     __table_args__ = (
         Index("idx_boq_project", "project_id"),
         Index("idx_boq_group", "boq_group_id"),
@@ -171,6 +178,59 @@ class BOQAudit(Base, TimestampMixin):
     __table_args__ = (
         Index("idx_boq_audit_boq", "boq_id"),
         Index("idx_boq_audit_boq_created", "boq_id", "created_at"),
+    )
+
+
+class BOQMaterialEstimate(Base, TimestampMixin):
+    """Per-BOQ-item Bill of Materials (BOM) / Rate Analysis material estimate."""
+
+    __tablename__ = "boq_material_estimates"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+
+    boq_item_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("boq_items.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    material_master_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("material_master.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+
+    quantity_per_unit: Mapped[Decimal] = mapped_column(
+        DECIMAL(18, 4), nullable=False, default=0, server_default="0"
+    )
+
+    total_estimated_quantity: Mapped[Decimal] = mapped_column(
+        DECIMAL(18, 3), nullable=False, default=0, server_default="0"
+    )
+
+    unit: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+
+    estimated_rate: Mapped[Decimal] = mapped_column(
+        DECIMAL(18, 2), nullable=False, default=0, server_default="0"
+    )
+
+    estimated_amount: Mapped[Decimal] = mapped_column(
+        DECIMAL(18, 2), nullable=False, default=0, server_default="0"
+    )
+
+    notes: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+
+    boq_item = relationship("BOQ", back_populates="material_estimates")
+    material_master = relationship("MaterialMaster", lazy="selectin")
+
+    __table_args__ = (
+        UniqueConstraint(
+            "boq_item_id",
+            "material_master_id",
+            name="uq_boq_material_estimate",
+        ),
     )
 
 

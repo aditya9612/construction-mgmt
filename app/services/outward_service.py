@@ -58,6 +58,7 @@ async def create_material_issue(
     issued_to: Optional[str] = None,
     contractor_id: Optional[int] = None,
     boq_item_id: Optional[int] = None,
+    work_order_id: Optional[int] = None,
     idempotency_key: Optional[str] = None,
     remarks: Optional[str] = None,
 ) -> MaterialIssue:
@@ -94,6 +95,42 @@ async def create_material_issue(
         raise NotFoundError(f"Project {project_id} not found")
     if project.company_id != company_id:
         raise AppError(status_code=403, message="Forbidden: Project belongs to a different company")
+
+    # 2.1 Validate Work Order & Contractor linkage (if provided)
+    if work_order_id is not None:
+        from app.models.work_order import WorkOrder
+        work_order = await db.get(WorkOrder, work_order_id)
+        if not work_order:
+            raise NotFoundError(f"Work Order {work_order_id} not found")
+        if work_order.project_id != project_id:
+            raise AppError(status_code=400, message=f"Work Order {work_order_id} does not belong to Project {project_id}")
+        if contractor_id is not None and work_order.contractor_id is not None:
+            if work_order.contractor_id != contractor_id:
+                raise AppError(
+                    status_code=400,
+                    message=f"Work Order {work_order_id} belongs to Contractor {work_order.contractor_id}, not {contractor_id}",
+                )
+        if contractor_id is None and work_order.contractor_id is not None:
+            contractor_id = work_order.contractor_id
+        if boq_item_id is None and work_order.boq_id is not None:
+            boq_item_id = work_order.boq_id
+
+    # 2.2 Validate Contractor (if provided)
+    if contractor_id is not None:
+        contractor = await db.get(Contractor, contractor_id)
+        if not contractor:
+            raise NotFoundError(f"Contractor {contractor_id} not found")
+        if contractor.company_id is not None and contractor.company_id != company_id:
+            raise AppError(status_code=403, message="Forbidden: Contractor belongs to a different company")
+
+    # 2.3 Validate BOQ Item (if provided)
+    if boq_item_id is not None:
+        from app.models.boq import BOQ
+        boq_item = await db.get(BOQ, boq_item_id)
+        if not boq_item:
+            raise NotFoundError(f"BOQ item {boq_item_id} not found")
+        if boq_item.project_id != project_id:
+            raise AppError(status_code=400, message=f"BOQ item {boq_item_id} does not belong to Project {project_id}")
 
     # 3. Lock and validate Material on site
     stmt_mat = (
@@ -136,6 +173,7 @@ async def create_material_issue(
             issue_type=issue_type,
             issued_to=issued_to,
             contractor_id=contractor_id,
+            work_order_id=work_order_id,
             boq_item_id=boq_item_id,
             idempotency_key=idempotency_key,
             status="ISSUED",
@@ -263,21 +301,38 @@ async def create_material_issue(
     # 10. Financial Audit Ledger and MaterialTransaction
     mat_tx = MaterialTransaction(
         material_id=material.id,
+        project_id=project_id,
+        boq_item_id=boq_item_id,
         type=TransactionType.USAGE,
         quantity=quantity,
         rate=mwa_rate,
         total_amount=mwa_total_amount,
+        reference_id=issue.issue_number,
+        remarks=remarks,
     )
     db.add(mat_tx)
 
     ledger_entry = MaterialLedger(
         material_id=material.id,
+        project_id=project_id,
+        boq_item_id=boq_item_id,
         type=TransactionType.USAGE,
         quantity=quantity,
         rate=mwa_rate,
         total_amount=mwa_total_amount,
+        reference_id=issue.issue_number,
+        remarks=remarks,
     )
     db.add(ledger_entry)
+    await db.flush()
+
+    # P0: Live BOQ Actuals update if boq_item_id is linked
+    if boq_item_id is not None:
+        from app.utils.boq_calc import recalculate_boq_actuals
+        try:
+            await recalculate_boq_actuals(db, boq_id=boq_item_id, lock=True)
+        except Exception as exc:
+            logger.warning(f"Could not recalculate BOQ {boq_item_id} actuals: {exc}")
 
     # 11. Event Notifications (Area B & E)
     await notify_company_stakeholders(
@@ -351,6 +406,7 @@ async def list_material_issues(
     company_id: Optional[int] = None,
     project_id: Optional[int] = None,
     material_id: Optional[int] = None,
+    work_order_id: Optional[int] = None,
     issue_type: Optional[str] = None,
     skip: int = 0,
     limit: int = 50,
@@ -371,6 +427,8 @@ async def list_material_issues(
         conditions.append(MaterialIssue.project_id == project_id)
     if material_id:
         conditions.append(MaterialIssue.material_id == material_id)
+    if work_order_id:
+        conditions.append(MaterialIssue.work_order_id == work_order_id)
     if issue_type:
         conditions.append(MaterialIssue.issue_type == issue_type)
 

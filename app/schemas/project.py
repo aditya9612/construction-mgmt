@@ -1262,11 +1262,22 @@ class SiteRequestCreate(BaseSchema):
     project_id: int
     request_type: SiteRequestType
     description: str
-    quantity: float
+    quantity: float = Field(..., ge=0)
+    material_master_id: Optional[int] = None
+    boq_item_id: Optional[int] = None
+    unit: Optional[str] = None
+    required_date: Optional[dt_date] = None
+    remarks: Optional[str] = None
 
     @field_validator("description")
     def validate_description(cls, v):
         return validate_non_empty_string(v)
+
+    @model_validator(mode="after")
+    def validate_material_quantity(self):
+        if self.request_type == SiteRequestType.MATERIAL and self.quantity <= 0:
+            raise ValueError("Quantity must be greater than 0 for Material requests")
+        return self
 
 
 # ===================== ACTION =====================
@@ -1274,6 +1285,13 @@ class SiteRequestCreate(BaseSchema):
 
 class SiteRequestAction(BaseSchema):
     remarks: Optional[str] = None
+
+
+class SiteRequestConvertToPO(BaseSchema):
+    supplier_id: int
+    rate: Decimal = Field(..., gt=Decimal("0.00"))
+    quantity: Optional[Decimal] = Field(default=None, gt=Decimal("0.000"))
+    po_number: Optional[str] = None
 
 
 # ===================== OUTPUT =====================
@@ -1285,6 +1303,11 @@ class SiteRequestOut(BaseSchema):
     request_type: SiteRequestType
     description: str
     quantity: float
+    material_master_id: Optional[int] = None
+    boq_item_id: Optional[int] = None
+    unit: Optional[str] = None
+    required_date: Optional[dt_date] = None
+    remarks: Optional[str] = None
     requested_by: int
     approved_by: Optional[int]
     status: SiteRequestStatus

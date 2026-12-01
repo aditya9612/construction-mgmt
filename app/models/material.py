@@ -383,6 +383,11 @@ class PurchaseOrder(Base, TimestampMixin):
         nullable=True,
         index=True,
     )
+    site_request_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("site_requests.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
 
     supplier_id: Mapped[int] = mapped_column(ForeignKey("suppliers.id"))
     project_id: Mapped[Optional[int]] = mapped_column(
@@ -418,6 +423,7 @@ class PurchaseOrder(Base, TimestampMixin):
     supplier = relationship("Supplier", lazy="selectin")
     project = relationship("Project", lazy="selectin")
     material = relationship("Material", lazy="selectin")
+    site_request = relationship("SiteRequest", lazy="selectin")
     items = relationship(
         "PurchaseOrderItem",
         back_populates="purchase_order",

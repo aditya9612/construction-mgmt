@@ -1064,12 +1064,30 @@ class SiteRequest(Base, TimestampMixin):
     description = Column(Text)
     quantity = Column(Float)
 
+    material_master_id = Column(
+        Integer,
+        ForeignKey("material_master.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    boq_item_id = Column(
+        Integer,
+        ForeignKey("boq_items.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    unit = Column(String(50), nullable=True)
+    required_date = Column(Date, nullable=True)
+    remarks = Column(Text, nullable=True)
+
     requested_by = Column(Integer, ForeignKey("users.id"))
     approved_by = Column(Integer, ForeignKey("users.id"), nullable=True)
 
-    status = Column(String(20), default="Pending")  # Pending / Approved / Rejected
+    status = Column(String(20), default="Pending")  # Pending / Approved / Rejected / Converted
 
     project = relationship("Project")
+    material_master = relationship("MaterialMaster", lazy="selectin")
+    boq_item = relationship("BOQ", lazy="selectin")
 
 
 # ============================================

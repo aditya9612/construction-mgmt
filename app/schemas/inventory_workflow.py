@@ -43,6 +43,7 @@ class PurchaseOrderCreate(BaseModel):
     project_id: Optional[int] = None
     is_company_wide: bool = False
     boq_item_id: Optional[int] = None
+    site_request_id: Optional[int] = None
     po_number: Optional[str] = None
     items: List[PurchaseOrderItemCreate]
 
@@ -72,6 +73,8 @@ class PurchaseOrderOut(BaseModel):
     is_company_wide: bool
     supplier_id: int
     project_id: Optional[int]
+    boq_item_id: Optional[int] = None
+    site_request_id: Optional[int] = None
     status: str
     quantity: Optional[Decimal]
     rate: Optional[Decimal]
@@ -165,6 +168,7 @@ class MaterialIssueCreate(BaseModel):
     issue_type: str = "SITE_CONSUMPTION"  # SITE_CONSUMPTION, SUBCONTRACTOR_ISSUE, TRANSFER
     issued_to: Optional[str] = None
     contractor_id: Optional[int] = None
+    work_order_id: Optional[int] = None
     boq_item_id: Optional[int] = None
     idempotency_key: Optional[str] = None
     remarks: Optional[str] = None
@@ -193,6 +197,7 @@ class MaterialIssueOut(BaseModel):
     issue_type: str
     issued_to: Optional[str]
     contractor_id: Optional[int]
+    work_order_id: Optional[int] = None
     boq_item_id: Optional[int]
     idempotency_key: Optional[str]
     status: str

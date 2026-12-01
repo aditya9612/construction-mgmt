@@ -2,6 +2,7 @@ from typing import Optional
 from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select, func
+from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import date
 from app.db.session import get_db_session
@@ -12,7 +13,7 @@ from app.models.owner import OwnerTransaction
 from app.models.accountant import JournalEntry, JournalLine
 from app.utils.accounting import get_accounts_receivable, get_revenue_account
 
-from app.schemas.billing import RABillCreate, RABillUpdate, RABillOut
+from app.schemas.billing import RABillCreate, RABillUpdate, RABillOut, WorkOrderAutoRABillRequest
 from app.schemas.base import PaginatedResponse, PaginationMeta
 
 from app.utils.helpers import NotFoundError, ValidationError
@@ -181,17 +182,27 @@ async def create_ra_bill(
 
     gross = payload.quantity * payload.rate
 
-    if payload.deductions > gross:
+    effective_deductions = payload.deductions
+    if effective_deductions > gross:
         raise ValidationError("Deductions cannot exceed gross")
 
-    net = gross - payload.deductions
+    if payload.work_order_id and getattr(payload, "auto_deduct_materials", False):
+        recovery = await _compute_work_order_material_recovery(db, payload.work_order_id)
+        unrecovered = recovery["unrecovered_material_cost"]
+        if unrecovered > Decimal("0.00"):
+            remaining_capacity = max(Decimal("0.00"), gross - effective_deductions)
+            effective_deductions = effective_deductions + min(unrecovered, remaining_capacity)
+
+    net = gross - effective_deductions
     gst_amount = (net * payload.gst_percent) / 100
     total = net + gst_amount
 
     # ================= Create RA Bill =================
 
+    bill_data = payload.model_dump(exclude={"auto_deduct_materials", "deductions"})
     obj = RABill(
-        **payload.model_dump(),
+        **bill_data,
+        deductions=effective_deductions,
         gross_amount=gross,
         net_amount=net,
         total_amount=total,
@@ -696,3 +707,168 @@ async def pay_bill(
     await db.flush()
 
     return {"message": "Paid"}
+
+
+# ================================================================
+# MATERIAL RECOVERY SUMMARY & AUTO RA BILL FOR WORK ORDER
+# ================================================================
+async def _compute_work_order_material_recovery(
+    db: AsyncSession,
+    work_order_id: int,
+) -> dict:
+    """Shared helper to compute issued material costs and unrecovered balance for a Work Order."""
+    from app.models.inventory import MaterialIssue
+
+    stmt_issues = (
+        select(MaterialIssue)
+        .options(
+            selectinload(MaterialIssue.allocations),
+            selectinload(MaterialIssue.material),
+        )
+        .where(
+            MaterialIssue.work_order_id == work_order_id,
+            MaterialIssue.status == "ISSUED",
+        )
+    )
+    issues = (await db.execute(stmt_issues)).scalars().all()
+
+    total_issued_material_cost = Decimal("0.00")
+    detailed_materials = []
+
+    for issue in issues:
+        issue_amount = sum(
+            (alloc.total_amount for alloc in issue.allocations),
+            Decimal("0.00"),
+        )
+        total_issued_material_cost += issue_amount
+        mat_name = issue.material.material_name if issue.material else f"Material #{issue.material_id}"
+        detailed_materials.append({
+            "issue_id": issue.id,
+            "issue_number": issue.issue_number,
+            "material_id": issue.material_id,
+            "material_name": mat_name,
+            "quantity": float(issue.quantity),
+            "amount": float(issue_amount),
+            "issued_at": issue.created_at.isoformat() if issue.created_at else None,
+        })
+
+    stmt_deductions = select(func.coalesce(func.sum(RABill.deductions), Decimal("0.00"))).where(
+        RABill.work_order_id == work_order_id,
+        RABill.status != "Rejected",
+    )
+    already_deducted = await db.scalar(stmt_deductions) or Decimal("0.00")
+    unrecovered = max(Decimal("0.00"), total_issued_material_cost - already_deducted)
+
+    return {
+        "total_material_issued_cost": total_issued_material_cost,
+        "already_deducted_in_bills": already_deducted,
+        "unrecovered_material_cost": unrecovered,
+        "total_issues_count": len(issues),
+        "issued_materials": detailed_materials,
+    }
+
+
+@router.get("/work-orders/{work_order_id}/material-recovery-summary")
+async def get_work_order_material_recovery_summary(
+    work_order_id: int,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(require_permission("billing.view")),
+):
+    """
+    Computes unrecovered material cost for a contractor's Work Order.
+    Aggregates all MaterialIssue records linked to this work_order_id,
+    subtracts existing deductions across active RA Bills, and returns
+    the suggested net deduction for upcoming billing.
+    """
+    from app.models.work_order import WorkOrder
+
+    work_order = await db.get(WorkOrder, work_order_id)
+    if not work_order:
+        raise NotFoundError("Work order not found")
+
+    await assert_project_access(db, project_id=work_order.project_id, current_user=current_user)
+
+    recovery = await _compute_work_order_material_recovery(db, work_order_id)
+
+    return {
+        "work_order_id": work_order.id,
+        "work_order_number": work_order.work_order_number,
+        "contractor_id": work_order.contractor_id,
+        "project_id": work_order.project_id,
+        "total_material_issued_cost": float(recovery["total_material_issued_cost"]),
+        "already_deducted_in_bills": float(recovery["already_deducted_in_bills"]),
+        "unrecovered_material_cost": float(recovery["unrecovered_material_cost"]),
+        "suggested_deduction": float(recovery["unrecovered_material_cost"]),
+        "total_issues_count": recovery["total_issues_count"],
+        "issued_materials": recovery["issued_materials"],
+    }
+
+
+@router.post("/work-orders/{work_order_id}/generate-ra-bill", response_model=RABillOut)
+async def generate_ra_bill_from_work_order(
+    work_order_id: int,
+    payload: WorkOrderAutoRABillRequest = WorkOrderAutoRABillRequest(),
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(require_permission("billing.create")),
+):
+    """
+    One-click RA Bill generation directly from Work Order progress (Gap 6).
+    Automatically calculates unbilled completed quantity (completed_quantity - already_billed)
+    and optionally deducts unrecovered contractor material issues.
+    """
+    from app.models.work_order import WorkOrder
+
+    work_order = await db.get(WorkOrder, work_order_id)
+    if not work_order:
+        raise NotFoundError("Work order not found")
+
+    await assert_project_access(db, project_id=work_order.project_id, current_user=current_user)
+
+    already_billed = (
+        await db.scalar(
+            select(func.coalesce(func.sum(RABill.quantity), Decimal("0.000"))).where(
+                RABill.work_order_id == work_order_id
+            )
+        )
+        or Decimal("0.000")
+    )
+    completed_qty = Decimal(str(work_order.completed_quantity or 0))
+    available_qty = completed_qty - already_billed
+
+    if available_qty <= Decimal("0.000"):
+        raise ValidationError(
+            f"No unbilled completed quantity remaining on Work Order {work_order.work_order_number} "
+            f"(Completed: {completed_qty}, Already Billed: {already_billed})."
+        )
+
+    target_qty = payload.quantity if payload.quantity is not None else available_qty
+
+    bill_number = payload.bill_number
+    if not bill_number:
+        existing_count = (
+            await db.scalar(
+                select(func.count(RABill.id)).where(RABill.work_order_id == work_order_id)
+            )
+            or 0
+        )
+        candidate = f"RA-{work_order.work_order_number}-{existing_count + 1:03d}"
+        exists = await db.scalar(select(RABill.id).where(RABill.bill_number == candidate))
+        if exists:
+            import uuid
+            candidate = f"RA-{work_order.work_order_number}-{uuid.uuid4().hex[:4].upper()}"
+        bill_number = candidate
+
+    ra_payload = RABillCreate(
+        project_id=work_order.project_id,
+        contractor_id=work_order.contractor_id,
+        work_order_id=work_order.id,
+        bill_number=bill_number,
+        work_description=payload.work_description or work_order.work_description,
+        quantity=target_qty,
+        rate=work_order.rate,
+        deductions=payload.extra_deductions,
+        auto_deduct_materials=payload.auto_deduct_materials,
+        gst_percent=payload.gst_percent,
+        bill_date=payload.bill_date or date.today(),
+    )
+    return await create_ra_bill(payload=ra_payload, db=db, current_user=current_user)

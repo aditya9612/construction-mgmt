@@ -1,6 +1,6 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 
 from sqlalchemy import select, func, and_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,7 +8,7 @@ from sqlalchemy.orm import selectinload
 
 from app.models.material import PurchaseOrder, Material, Supplier
 from app.models.purchase_order import PurchaseOrderItem
-from app.models.project import Project
+from app.models.project import Project, SiteRequest
 from app.models.company import Company
 from app.models.master_data import MaterialMaster, Unit
 from app.models.inventory import GoodsReceiptNote
@@ -22,6 +22,100 @@ async def generate_po_number(db: AsyncSession) -> str:
     return await allocate_material_code(db, prefix="PO", padding=5)
 
 
+async def _validate_boq_budget_and_bom_caps(
+    db: AsyncSession,
+    boq_item_id: int,
+    project_id: Optional[int],
+    po_total_amount: Decimal,
+    line_items: List[Dict[str, Any]],
+    exclude_po_id: Optional[int] = None,
+) -> None:
+    """
+    Validates that a Purchase Order fits within:
+    1) The remaining BOQ item cost budget (BOQ.total_cost), AND
+    2) Any per-material BOM estimated quantity cap (BOQMaterialEstimate.total_estimated_quantity).
+    """
+    from app.models.boq import BOQ, BOQMaterialEstimate
+
+    boq = await db.get(BOQ, boq_item_id)
+    if not boq:
+        raise NotFoundError(f"BOQ item with ID {boq_item_id} not found")
+    if project_id and boq.project_id != project_id:
+        raise AppError(status_code=400, message=f"BOQ item {boq_item_id} does not belong to Project {project_id}")
+
+    stmt_committed = select(
+        func.coalesce(func.sum(PurchaseOrder.total_amount), Decimal("0.00"))
+    ).where(
+        PurchaseOrder.boq_item_id == boq_item_id,
+        PurchaseOrder.status.notin_(["CANCELLED", "REJECTED"]),
+        PurchaseOrder.is_deleted == False,
+    )
+    if exclude_po_id is not None:
+        stmt_committed = stmt_committed.where(PurchaseOrder.id != exclude_po_id)
+
+    already_committed = await db.scalar(stmt_committed) or Decimal("0.00")
+    boq_budget = boq.total_cost or (boq.quantity * boq.unit_cost) or Decimal("0.00")
+
+    if boq_budget > Decimal("0.00"):
+        remaining_budget = boq_budget - already_committed
+        if po_total_amount > remaining_budget:
+            raise AppError(
+                status_code=400,
+                message=(
+                    f"Purchase Order total (₹{po_total_amount:.2f}) exceeds remaining BOQ budget (₹{remaining_budget:.2f}) "
+                    f"for BOQ item '{boq.item_name}'. Total Budget: ₹{boq_budget:.2f}, Already Committed: ₹{already_committed:.2f}."
+                ),
+            )
+
+    bom_rows = (
+        await db.execute(
+            select(BOQMaterialEstimate).where(BOQMaterialEstimate.boq_item_id == boq_item_id)
+        )
+    ).scalars().all()
+
+    if bom_rows and line_items:
+        bom_by_master = {row.material_master_id: row for row in bom_rows}
+        req_qty_by_master: Dict[int, Tuple[Decimal, str]] = {}
+        for item in line_items:
+            mm_id = item.get("mat_master_id")
+            if mm_id is None:
+                continue
+            qty = Decimal(str(item.get("qty") or "0.000"))
+            name = item.get("mat_name") or f"Material #{mm_id}"
+            prev_qty, _ = req_qty_by_master.get(mm_id, (Decimal("0.000"), name))
+            req_qty_by_master[mm_id] = (prev_qty + qty, name)
+
+        for mm_id, (req_qty, mat_name) in req_qty_by_master.items():
+            bom_est = bom_by_master.get(mm_id)
+            if not bom_est or (bom_est.total_estimated_quantity or Decimal("0.000")) <= Decimal("0.000"):
+                continue
+
+            stmt_qty_ordered = (
+                select(func.coalesce(func.sum(PurchaseOrderItem.quantity), Decimal("0.000")))
+                .join(PurchaseOrder, PurchaseOrderItem.purchase_order_id == PurchaseOrder.id)
+                .where(
+                    PurchaseOrder.boq_item_id == boq_item_id,
+                    PurchaseOrder.status.notin_(["CANCELLED", "REJECTED"]),
+                    PurchaseOrder.is_deleted == False,
+                    PurchaseOrderItem.is_deleted == False,
+                    PurchaseOrderItem.material_master_id == mm_id,
+                )
+            )
+            if exclude_po_id is not None:
+                stmt_qty_ordered = stmt_qty_ordered.where(PurchaseOrder.id != exclude_po_id)
+
+            already_ordered_qty = await db.scalar(stmt_qty_ordered) or Decimal("0.000")
+            remaining_qty = bom_est.total_estimated_quantity - already_ordered_qty
+            if req_qty > remaining_qty:
+                raise AppError(
+                    status_code=400,
+                    message=(
+                        f"Purchase Order quantity ({req_qty}) for '{mat_name}' exceeds remaining BOQ BOM limit ({remaining_qty}) "
+                        f"for BOQ item '{boq.item_name}'. BOM Estimate: {bom_est.total_estimated_quantity}, Already Ordered: {already_ordered_qty}."
+                    ),
+                )
+
+
 async def create_purchase_order(
     db: AsyncSession,
     company_id: Optional[int],
@@ -31,6 +125,7 @@ async def create_purchase_order(
     project_id: Optional[int] = None,
     is_company_wide: bool = False,
     boq_item_id: Optional[int] = None,
+    site_request_id: Optional[int] = None,
     po_number: Optional[str] = None,
 ) -> PurchaseOrder:
     """
@@ -147,6 +242,46 @@ async def create_purchase_order(
             "unit": unit_name,
         })
 
+    # 4.1 P2 & Gap 5: Strict BOQ Budget & BOM Quantity Validation Check
+    if boq_item_id is not None:
+        await _validate_boq_budget_and_bom_caps(
+            db=db,
+            boq_item_id=boq_item_id,
+            project_id=project_id,
+            po_total_amount=total_po_amount,
+            line_items=validated_items,
+        )
+
+    # 4.2 Gap 4: Validate Site Request (Material Indent) linkage if provided
+    site_req = None
+    if site_request_id is not None:
+        site_req = (
+            await db.execute(
+                select(SiteRequest).where(SiteRequest.id == site_request_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        if not site_req:
+            raise NotFoundError(f"Site Request {site_request_id} not found")
+        if project_id and site_req.project_id != project_id:
+            raise AppError(status_code=400, message=f"Site Request {site_request_id} belongs to a different project")
+        if site_req.status != "Approved":
+            raise AppError(
+                status_code=400,
+                message=f"Site Request {site_request_id} must be 'Approved' before creating a Purchase Order (current status: '{site_req.status}').",
+            )
+        existing_po_for_req = await db.scalar(
+            select(PurchaseOrder.id).where(
+                PurchaseOrder.site_request_id == site_request_id,
+                PurchaseOrder.status.notin_(["CANCELLED", "REJECTED"]),
+                PurchaseOrder.is_deleted == False,
+            )
+        )
+        if existing_po_for_req:
+            raise AppError(
+                status_code=400,
+                message=f"Site Request {site_request_id} is already linked to active Purchase Order #{existing_po_for_req}.",
+            )
+
     first_item = validated_items[0]
     po = PurchaseOrder(
         company_id=effective_company_id,
@@ -155,6 +290,7 @@ async def create_purchase_order(
         supplier_id=supplier_id,
         project_id=project_id,
         boq_item_id=boq_item_id,
+        site_request_id=site_request_id,
         status="CREATED",
         material_id=first_item["mat_id"],
         material_name=first_item["mat_name"],
@@ -163,6 +299,8 @@ async def create_purchase_order(
         total_amount=total_po_amount,
     )
     db.add(po)
+    if site_req is not None:
+        site_req.status = "Converted"
     await db.flush()
 
     for v_item in validated_items:
@@ -533,6 +671,33 @@ async def update_purchase_order(
                 status="PENDING",
             )
             db.add(new_item)
+
+    # P2 & Gap 5: Validate BOQ Budget & BOM Quantity Cap if po.boq_item_id is set
+    if po.boq_item_id is not None:
+        await db.flush()
+        check_items = [
+            {
+                "mat_master_id": it.material_master_id,
+                "mat_name": it.material_name,
+                "qty": it.quantity,
+            }
+            for it in (
+                await db.execute(
+                    select(PurchaseOrderItem).where(
+                        PurchaseOrderItem.purchase_order_id == po.id,
+                        PurchaseOrderItem.is_deleted == False,
+                    )
+                )
+            ).scalars().all()
+        ]
+        await _validate_boq_budget_and_bom_caps(
+            db=db,
+            boq_item_id=po.boq_item_id,
+            project_id=po.project_id,
+            po_total_amount=po.total_amount or Decimal("0.00"),
+            line_items=check_items,
+            exclude_po_id=po.id,
+        )
 
     await db.flush()
     return po
