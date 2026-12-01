@@ -67,7 +67,7 @@ class Settings(BaseSettings):
 
     # SHOULD_SEND_EMAIL: bool = True
 
-    RATE_LIMIT_TIMES: int = 60
+    RATE_LIMIT_TIMES: int = 300
     RATE_LIMIT_SECONDS: int = 60
 
     LOG_LEVEL: str = "INFO"  # DEBUG | INFO

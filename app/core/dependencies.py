@@ -1,11 +1,11 @@
+import asyncio
 from typing import Callable, Iterable, List, Optional, Dict, Any
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from sqlalchemy import select
+from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
-from app.cache.redis import cache_get_json, cache_set_json
+from sqlalchemy.orm import joinedload, selectinload
 from app.core.logger import logger
 from app.core.security import decode_access_token
 from app.db.session import get_db_session
@@ -78,68 +78,49 @@ async def get_current_user(
     # --------------------------------------------------
     if redis:
         try:
-            if jti:
+            if jti and iat:
+                is_blocked, logout_all_ts = await asyncio.gather(
+                    redis.exists(f"blocklist:jti:{jti}"),
+                    redis.get(f"logout_all:user:{user_id}"),
+                )
+            elif jti:
                 is_blocked = await redis.exists(f"blocklist:jti:{jti}")
-                if is_blocked:
-                    logger.warning(f"Blocked token used jti={jti}")
-                    raise HTTPException(
-                        status_code=status.HTTP_401_UNAUTHORIZED,
-                        detail="Token has been logged out",
-                    )
-
-            if iat:
+                logout_all_ts = None
+            elif iat:
+                is_blocked = 0
                 logout_all_ts = await redis.get(f"logout_all:user:{user_id}")
-                if logout_all_ts:
-                    if float(iat) < float(logout_all_ts):
-                        logger.warning(
-                            f"Token issued before logout_all for user={user_id}"
-                        )
-                        raise HTTPException(
-                            status_code=status.HTTP_401_UNAUTHORIZED,
-                            detail="All sessions have been terminated",
-                        )
+            else:
+                is_blocked = 0
+                logout_all_ts = None
+
+            if is_blocked:
+                logger.warning(f"Blocked token used jti={jti}")
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Token has been logged out",
+                )
+
+            if logout_all_ts and float(iat) < float(logout_all_ts):
+                logger.warning(
+                    f"Token issued before logout_all for user={user_id}"
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="All sessions have been terminated",
+                )
 
         except HTTPException:
             raise
         except Exception as e:
             logger.warning(f"Redis blocklist check failed: {e}")
 
-    # --------------------------------------------------
-    # Try Redis cache first
-    # --------------------------------------------------
-    cache_key = f"cache:user:{user_id}"
-
-    if redis:
-        try:
-            cached = await cache_get_json(redis, cache_key)
-
-            if cached:
-                user = await db.scalar(
-                    select(User)
-                    .options(selectinload(User.project_memberships))
-                    .where(User.id == int(user_id))
-                )
-
-                if user:
-                    if getattr(user, "is_deleted", False):
-                        logger.warning(f"Deleted user token access attempt id={user_id}")
-                        raise HTTPException(
-                            status_code=status.HTTP_403_FORBIDDEN,
-                            detail="Your account has been deleted. Please contact Admin.",
-                        )
-                    return user
-
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.warning(f"Redis cache read failed: {e}")
-
-    # --------------------------------------------------
-    # Fallback to database (ALWAYS EXECUTES)
-    # --------------------------------------------------
+    # Load User + memberships + company in a single query cycle (joinedload avoids a second Company query)
     user = await db.scalar(
         select(User)
-        .options(selectinload(User.project_memberships))
+        .options(
+            selectinload(User.project_memberships),
+            joinedload(User.company),
+        )
         .where(User.id == int(user_id))
     )
 
@@ -153,28 +134,6 @@ async def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Your account has been deleted. Please contact Admin.",
         )
-
-    # --------------------------------------------------
-    # Store in Redis for future requests
-    # --------------------------------------------------
-    if redis:
-        try:
-            await cache_set_json(
-                redis,
-                cache_key,
-                {
-                    "id": user.id,
-                    "email": user.email,
-                    "hashed_password": user.hashed_password,
-                    "full_name": user.full_name,
-                    "mobile": user.mobile,
-                    "role": user.role,
-                    "is_active": user.is_active,
-                    "is_deleted": user.is_deleted,
-                },
-            )
-        except Exception as e:
-            logger.warning(f"Redis cache write failed: {e}")
 
     return user
 
@@ -207,10 +166,12 @@ async def get_current_active_user(
             detail="User does not belong to any company.",
         )
 
-    # Normal user company must exist and be active
-    company = await db.scalar(
-        select(Company).where(Company.id == current_user.company_id)
-    )
+    # Normal user company must exist and be active (reuse eager-loaded company if present)
+    company = current_user.__dict__.get("company")
+    if company is None or company.id != current_user.company_id:
+        company = await db.scalar(
+            select(Company).where(Company.id == current_user.company_id)
+        )
     if not company or not company.is_active:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -352,28 +313,29 @@ async def get_effective_user_permissions(
     # B. TENANT ADMIN: Explicit Role Permissions + Dynamic Unassigned Catalog Injections
     # =========================================================================
     if is_admin:
-        # 1. Permissions explicitly assigned to Admin role in DB (excluding global wildcard reserved for Super Admin)
+        # 1 & 2 combined into one indexed EXISTS query:
+        # explicit Admin role permissions OR unassigned non-restricted catalog permissions
+        admin_role_exists = exists().where(
+            RolePermission.permission_id == Permission.id,
+            RolePermission.role.in_([UserRole.ADMIN.value, "Admin"]),
+        )
+        any_role_exists = exists().where(
+            RolePermission.permission_id == Permission.id,
+        )
         admin_perms_res = await db.execute(
-            select(Permission.code)
-            .join(RolePermission, RolePermission.permission_id == Permission.id)
-            .where(
-                RolePermission.role.in_([UserRole.ADMIN.value, "Admin"]),
+            select(Permission.code).where(
                 Permission.code != "*",
+                or_(
+                    admin_role_exists,
+                    and_(
+                        ~Permission.module.in_(["reports", "confidential"]),
+                        ~any_role_exists,
+                    ),
+                ),
             )
         )
         effective_permissions = set(admin_perms_res.scalars().all())
         effective_permissions.discard("*")
-
-        # 2. Dynamic runtime injection: catalog permissions that have not been assigned to any role yet
-        assigned_perm_ids_subq = select(RolePermission.permission_id).distinct()
-        unassigned_res = await db.execute(
-            select(Permission.code).where(
-                Permission.code != "*",
-                ~Permission.module.in_(["reports", "confidential"]),
-                ~Permission.id.in_(assigned_perm_ids_subq)
-            )
-        )
-        effective_permissions.update(unassigned_res.scalars().all())
 
         # 3. Check for user-level explicit revocations on this admin user
         override_res = await db.execute(

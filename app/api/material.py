@@ -84,7 +84,7 @@ from app.utils.project_report_pdf import generate_procurement_report_pdf
 from app.core.enums import IssueType, TransactionType, TransferStatus
 from app.utils.common import generate_business_id
 from app.utils.qr import generate_qr
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import noload, selectinload
 from fastapi.responses import FileResponse, StreamingResponse
 from starlette.background import BackgroundTask
 from app.services.notification_service import create_notification
@@ -508,6 +508,7 @@ async def calculate_best_supplier_for_material(
 
     all_pos_stmt = (
         select(PurchaseOrder)
+        .options(noload("*"))
         .where(*po_where)
         .order_by(PurchaseOrder.id.desc())
     )
@@ -518,8 +519,10 @@ async def calculate_best_supplier_for_material(
     for p in all_pos:
         po_by_supplier.setdefault(p.supplier_id, []).append(p)
 
-    supp_mats_stmt = select(Material).where(
-        Material.supplier_id.in_(supplier_ids), Material.is_deleted == False
+    supp_mats_stmt = (
+        select(Material)
+        .options(noload("*"))
+        .where(Material.supplier_id.in_(supplier_ids), Material.is_deleted == False)
     )
     if company_id:
         supp_mats_stmt = supp_mats_stmt.join(Project, Project.id == Material.project_id).where(

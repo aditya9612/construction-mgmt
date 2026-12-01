@@ -342,11 +342,12 @@ def create_app() -> FastAPI:
                     user_id = int(payload.get("sub"))
 
                     if user_id and redis:
-                        await redis.set(f"user:{user_id}:online", 1, ex=60)
-
-                        await redis.set(
-                            f"user:{user_id}:last_seen",
-                            get_naive_local_now().isoformat(),
+                        await asyncio.gather(
+                            redis.set(f"user:{user_id}:online", 1, ex=60),
+                            redis.set(
+                                f"user:{user_id}:last_seen",
+                                get_naive_local_now().isoformat(),
+                            ),
                         )
 
                 except JWTError:

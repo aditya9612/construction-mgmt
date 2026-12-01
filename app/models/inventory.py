@@ -72,7 +72,7 @@ class StockBatch(Base, TimestampMixin):
     project = relationship("Project", lazy="selectin")
     material_master = relationship("MaterialMaster", lazy="selectin")
     supplier = relationship("Supplier", lazy="selectin")
-    grn = relationship("GoodsReceiptNote", back_populates="batches", foreign_keys=[grn_id], lazy="selectin")
+    grn = relationship("GoodsReceiptNote", back_populates="batches", foreign_keys=[grn_id])
 
     __table_args__ = (
         Index("idx_batch_proj_mat", "project_id", "material_master_id"),
