@@ -26,7 +26,7 @@ async def recalculate_boq_actuals(db: AsyncSession, boq_id: int, lock: bool = Tr
     if not boq_item:
         raise ValueError(f"BOQ item {boq_id} not found")
 
-    # 1. Material Usage
+    # 1. Material Usage (net of Material Returns)
     mat_usage_stmt = select(
         func.sum(MaterialTransaction.total_amount),
         func.sum(MaterialTransaction.quantity)
@@ -38,6 +38,22 @@ async def recalculate_boq_actuals(db: AsyncSession, boq_id: int, lock: bool = Tr
     mat_usage_cost, mat_usage_qty = mat_usage_res.first()
     mat_usage_cost = Decimal(str(mat_usage_cost)) if mat_usage_cost is not None else Decimal("0")
     mat_usage_qty = Decimal(str(mat_usage_qty)) if mat_usage_qty is not None else Decimal("0")
+
+    mat_return_stmt = select(
+        func.sum(MaterialTransaction.total_amount),
+        func.sum(MaterialTransaction.quantity)
+    ).where(
+        MaterialTransaction.boq_item_id == boq_id,
+        MaterialTransaction.type.in_(["ADJUSTMENT", "RETURN"]),
+        MaterialTransaction.reference_id.like("MRN%"),
+    )
+    mat_ret_res = await db.execute(mat_return_stmt)
+    mat_ret_cost, mat_ret_qty = mat_ret_res.first()
+    mat_ret_cost = Decimal(str(mat_ret_cost)) if mat_ret_cost is not None else Decimal("0")
+    mat_ret_qty = Decimal(str(mat_ret_qty)) if mat_ret_qty is not None else Decimal("0")
+
+    mat_usage_cost = max(Decimal("0"), mat_usage_cost - mat_ret_cost)
+    mat_usage_qty = max(Decimal("0"), mat_usage_qty - mat_ret_qty)
 
     # 2. Expense (includes Attendance)
     expense_stmt = select(func.sum(Expense.amount)).where(Expense.boq_item_id == boq_id)

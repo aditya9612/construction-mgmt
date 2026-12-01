@@ -1079,13 +1079,60 @@ class SiteRequest(Base, TimestampMixin):
     unit = Column(String(50), nullable=True)
     required_date = Column(Date, nullable=True)
     remarks = Column(Text, nullable=True)
+    fulfillment_mode = Column(String(30), nullable=True, default="PURCHASE")
+    work_order_id = Column(
+        Integer,
+        ForeignKey("work_orders.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
 
     requested_by = Column(Integer, ForeignKey("users.id"))
     approved_by = Column(Integer, ForeignKey("users.id"), nullable=True)
 
-    status = Column(String(20), default="Pending")  # Pending / Approved / Rejected / Converted
+    status = Column(String(20), default="Pending")  # Pending / Approved / Rejected / Converted / Fulfilled
 
     project = relationship("Project")
+    material_master = relationship("MaterialMaster", lazy="selectin")
+    boq_item = relationship("BOQ", lazy="selectin")
+    work_order = relationship("WorkOrder", lazy="selectin")
+    items = relationship(
+        "SiteRequestItem",
+        back_populates="site_request",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+
+
+class SiteRequestItem(Base, TimestampMixin):
+    __tablename__ = "site_request_items"
+
+    id = Column(Integer, primary_key=True)
+    site_request_id = Column(
+        Integer,
+        ForeignKey("site_requests.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    material_master_id = Column(
+        Integer,
+        ForeignKey("material_master.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    boq_item_id = Column(
+        Integer,
+        ForeignKey("boq_items.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    description = Column(Text, nullable=True)
+    quantity = Column(Float, nullable=False)
+    unit = Column(String(50), nullable=True)
+    fulfilled_quantity = Column(Float, nullable=False, default=0.0)
+    status = Column(String(20), nullable=False, default="Pending")
+
+    site_request = relationship("SiteRequest", back_populates="items")
     material_master = relationship("MaterialMaster", lazy="selectin")
     boq_item = relationship("BOQ", lazy="selectin")
 

@@ -18,6 +18,8 @@ class RABillBase(BaseModel):
     quantity: Decimal
     rate: Decimal
     deductions: Decimal = Decimal("0")
+    material_deduction: Optional[Decimal] = None
+    other_deduction: Optional[Decimal] = None
     gst_percent: Decimal = Decimal("0")
     bill_date: date
 
@@ -30,6 +32,13 @@ class RABillBase(BaseModel):
     @field_validator("deductions", "gst_percent")
     @classmethod
     def non_negative_validator(cls, v):
+        return validate_non_negative(v)
+
+    @field_validator("material_deduction", "other_deduction")
+    @classmethod
+    def optional_non_negative_validator(cls, v):
+        if v is None:
+            return v
         return validate_non_negative(v)
 
 
@@ -73,6 +82,8 @@ class RABillUpdate(BaseModel):
     quantity: Optional[Decimal] = None
     rate: Optional[Decimal] = None
     deductions: Optional[Decimal] = None
+    material_deduction: Optional[Decimal] = None
+    other_deduction: Optional[Decimal] = None
     gst_percent: Optional[Decimal] = None
     status: Optional[str] = None
     bill_date: Optional[date] = None
@@ -85,7 +96,7 @@ class RABillUpdate(BaseModel):
         return validate_positive_required(v)
 
 
-    @field_validator("deductions", "gst_percent")
+    @field_validator("deductions", "material_deduction", "other_deduction", "gst_percent")
     @classmethod
     def non_negative_validator(cls, v):
         if v is None:
@@ -115,6 +126,8 @@ class RABillOut(BaseModel):
     rate: Decimal
     gross_amount: Decimal
     deductions: Decimal
+    material_deduction: Optional[Decimal] = None
+    other_deduction: Optional[Decimal] = None
     net_amount: Decimal
     gst_percent: Decimal
     total_amount: Decimal

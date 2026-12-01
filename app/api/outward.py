@@ -9,6 +9,7 @@ from app.models.user import User
 from app.schemas.inventory_workflow import (
     MaterialIssueCreate,
     MaterialIssueOut,
+    MaterialReturnCreate,
     BulkOutwardRowPreview,
     BulkOutwardPreviewResponse,
     BulkOutwardCommitRequest,
@@ -16,6 +17,7 @@ from app.schemas.inventory_workflow import (
 )
 from app.services.outward_service import (
     create_material_issue,
+    return_material_from_site,
     get_material_issue,
     list_material_issues,
     generate_bulk_outward_template,
@@ -63,6 +65,35 @@ async def create_issue_endpoint(
         contractor_id=payload.contractor_id,
         work_order_id=payload.work_order_id,
         boq_item_id=payload.boq_item_id,
+        idempotency_key=payload.idempotency_key,
+        remarks=payload.remarks,
+    )
+
+
+@router.post("/return", response_model=MaterialIssueOut, status_code=status.HTTP_201_CREATED)
+async def return_material_endpoint(
+    payload: MaterialReturnCreate,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(require_permission("outward.create")),
+):
+    """
+    Records a Contractor / Site Material Return (MRN) back into site inventory.
+    Restores StockBatch balance & site stock, updates BOQ actuals, and reduces
+    unrecovered Work Order material deduction balance.
+    """
+    eff_comp = _enforce_company_isolation(current_user, payload.company_id)
+    return await return_material_from_site(
+        db=db,
+        company_id=eff_comp,
+        user_id=current_user.id,
+        project_id=payload.project_id,
+        quantity=payload.quantity,
+        material_id=payload.material_id,
+        parent_issue_id=payload.parent_issue_id,
+        work_order_id=payload.work_order_id,
+        contractor_id=payload.contractor_id,
+        boq_item_id=payload.boq_item_id,
+        returned_by=payload.returned_by,
         idempotency_key=payload.idempotency_key,
         remarks=payload.remarks,
     )

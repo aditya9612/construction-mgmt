@@ -199,11 +199,32 @@ class MaterialIssueOut(BaseModel):
     contractor_id: Optional[int]
     work_order_id: Optional[int] = None
     boq_item_id: Optional[int]
+    parent_issue_id: Optional[int] = None
     idempotency_key: Optional[str]
     status: str
     created_by_id: int
     remarks: Optional[str]
     allocations: List[MaterialIssueAllocationOut] = []
+
+
+class MaterialReturnCreate(BaseModel):
+    company_id: int
+    project_id: int
+    material_id: Optional[int] = None
+    parent_issue_id: Optional[int] = None
+    quantity: Decimal = Field(..., gt=Decimal("0.000"))
+    work_order_id: Optional[int] = None
+    contractor_id: Optional[int] = None
+    boq_item_id: Optional[int] = None
+    returned_by: Optional[str] = None
+    idempotency_key: Optional[str] = None
+    remarks: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_material_or_parent_issue(self):
+        if self.material_id is None and self.parent_issue_id is None:
+            raise ValueError("Either material_id or parent_issue_id must be provided for material return.")
+        return self
 
 
 # ================= DAILY STOCK SCHEMAS =================

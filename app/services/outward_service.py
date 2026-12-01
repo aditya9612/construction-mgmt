@@ -380,6 +380,333 @@ async def create_material_issue(
     return issue
 
 
+async def return_material_from_site(
+    db: AsyncSession,
+    company_id: int,
+    user_id: int,
+    project_id: int,
+    quantity: Decimal,
+    material_id: Optional[int] = None,
+    parent_issue_id: Optional[int] = None,
+    work_order_id: Optional[int] = None,
+    contractor_id: Optional[int] = None,
+    boq_item_id: Optional[int] = None,
+    returned_by: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+    remarks: Optional[str] = None,
+) -> MaterialIssue:
+    """
+    Contractor / Site Material Return (MRN) back into site store inventory.
+    Restores FIFO StockBatch balances, increments Material.remaining_stock,
+    updates Ind AS 2 ProjectMaterialValuation, logs MaterialTransaction (RETURN),
+    recalculates BOQ live actuals, and reduces Work Order net issued material cost.
+    """
+    if quantity <= Decimal("0.000"):
+        raise AppError(status_code=400, message="Return quantity must be strictly greater than 0")
+
+    if idempotency_key:
+        existing_ret = (
+            await db.execute(
+                select(MaterialIssue)
+                .options(selectinload(MaterialIssue.allocations), selectinload(MaterialIssue.material))
+                .where(
+                    and_(
+                        MaterialIssue.company_id == company_id,
+                        MaterialIssue.idempotency_key == idempotency_key,
+                    )
+                )
+            )
+        ).scalar_one_or_none()
+        if existing_ret:
+            return existing_ret
+
+    project = await db.get(Project, project_id)
+    if not project:
+        raise NotFoundError(f"Project {project_id} not found")
+    if project.company_id != company_id:
+        raise AppError(status_code=403, message="Forbidden: Project belongs to a different company")
+
+    parent_issue = None
+    if parent_issue_id is not None:
+        parent_issue = (
+            await db.execute(
+                select(MaterialIssue)
+                .options(selectinload(MaterialIssue.allocations))
+                .where(MaterialIssue.id == parent_issue_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if not parent_issue or parent_issue.status != "ISSUED":
+            raise NotFoundError(f"Issued Material Issue {parent_issue_id} not found")
+        if parent_issue.project_id != project_id or parent_issue.company_id != company_id:
+            raise AppError(status_code=400, message=f"Material Issue {parent_issue_id} does not belong to Project {project_id}")
+
+        already_returned = (
+            await db.scalar(
+                select(func.coalesce(func.sum(MaterialIssue.quantity), Decimal("0.000"))).where(
+                    MaterialIssue.parent_issue_id == parent_issue_id,
+                    MaterialIssue.status == "RETURNED",
+                )
+            )
+            or Decimal("0.000")
+        )
+        max_returnable = Decimal(str(parent_issue.quantity)) - Decimal(str(already_returned))
+        if quantity > max_returnable:
+            raise AppError(
+                status_code=400,
+                message=(
+                    f"Return quantity ({quantity}) exceeds remaining returnable quantity ({max_returnable}) "
+                    f"for Issue {parent_issue.issue_number} (Issued: {parent_issue.quantity}, Already Returned: {already_returned})."
+                ),
+            )
+
+        if material_id is not None and material_id != parent_issue.material_id:
+            raise AppError(status_code=400, message="material_id does not match the original Material Issue")
+        material_id = parent_issue.material_id
+        if work_order_id is None:
+            work_order_id = parent_issue.work_order_id
+        elif parent_issue.work_order_id is not None and work_order_id != parent_issue.work_order_id:
+            raise AppError(status_code=400, message="work_order_id does not match the original Material Issue")
+        if contractor_id is None:
+            contractor_id = parent_issue.contractor_id
+        if boq_item_id is None:
+            boq_item_id = parent_issue.boq_item_id
+
+    if material_id is None:
+        raise AppError(status_code=400, message="material_id or parent_issue_id is required")
+
+    if work_order_id is not None:
+        from app.models.work_order import WorkOrder
+        wo = await db.get(WorkOrder, work_order_id)
+        if not wo:
+            raise NotFoundError(f"Work Order {work_order_id} not found")
+        if wo.project_id != project_id:
+            raise AppError(status_code=400, message=f"Work Order {work_order_id} does not belong to Project {project_id}")
+        if contractor_id is None and wo.contractor_id is not None:
+            contractor_id = wo.contractor_id
+        if boq_item_id is None and wo.boq_id is not None:
+            boq_item_id = wo.boq_id
+
+        if parent_issue is None:
+            issued_wo = (
+                await db.scalar(
+                    select(func.coalesce(func.sum(MaterialIssue.quantity), Decimal("0.000"))).where(
+                        MaterialIssue.work_order_id == work_order_id,
+                        MaterialIssue.material_id == material_id,
+                        MaterialIssue.status == "ISSUED",
+                    )
+                )
+                or Decimal("0.000")
+            )
+            returned_wo = (
+                await db.scalar(
+                    select(func.coalesce(func.sum(MaterialIssue.quantity), Decimal("0.000"))).where(
+                        MaterialIssue.work_order_id == work_order_id,
+                        MaterialIssue.material_id == material_id,
+                        MaterialIssue.status == "RETURNED",
+                    )
+                )
+                or Decimal("0.000")
+            )
+            net_wo_held = Decimal(str(issued_wo)) - Decimal(str(returned_wo))
+            if quantity > net_wo_held:
+                raise AppError(
+                    status_code=400,
+                    message=(
+                        f"Return quantity ({quantity}) exceeds unreturned material issued to Work Order #{work_order_id} "
+                        f"({net_wo_held} remaining)."
+                    ),
+                )
+
+    material = (
+        await db.execute(
+            select(Material)
+            .where(and_(Material.id == material_id, Material.project_id == project_id, Material.is_deleted == False))
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if not material:
+        raise NotFoundError(f"Material {material_id} not found on project {project_id}")
+
+    return_number = await allocate_material_code(db, prefix="MRN", padding=5)
+
+    savepoint = await db.begin_nested()
+    try:
+        ret_issue = MaterialIssue(
+            issue_number=return_number,
+            company_id=company_id,
+            project_id=project_id,
+            material_master_id=material.material_master_id,
+            material_id=material.id,
+            quantity=quantity,
+            issue_type="RETURN",
+            issued_to=returned_by,
+            contractor_id=contractor_id,
+            work_order_id=work_order_id,
+            boq_item_id=boq_item_id,
+            parent_issue_id=parent_issue_id,
+            idempotency_key=idempotency_key,
+            status="RETURNED",
+            created_by_id=user_id,
+            remarks=remarks,
+        )
+        db.add(ret_issue)
+        await db.flush()
+    except IntegrityError as e:
+        await savepoint.rollback()
+        if idempotency_key:
+            existing_ret = (
+                await db.execute(
+                    select(MaterialIssue)
+                    .options(selectinload(MaterialIssue.allocations))
+                    .where(and_(MaterialIssue.company_id == company_id, MaterialIssue.idempotency_key == idempotency_key))
+                )
+            ).scalar_one_or_none()
+            if existing_ret:
+                return existing_ret
+        raise AppError(status_code=409, message=f"Integrity conflict during material return: {e}")
+
+    # Restore StockBatch balances & compute exact financial return amount
+    remaining_to_restore = quantity
+    total_return_amount = Decimal("0.00")
+
+    if parent_issue and parent_issue.allocations:
+        for orig_alloc in reversed(list(parent_issue.allocations)):
+            if remaining_to_restore <= Decimal("0.000"):
+                break
+            batch = await db.get(StockBatch, orig_alloc.batch_id)
+            if not batch:
+                continue
+            restore_qty = min(remaining_to_restore, Decimal(str(orig_alloc.allocated_quantity)))
+            batch.current_balance += restore_qty
+            batch.status = "ACTIVE"
+            restore_amt = (restore_qty * Decimal(str(orig_alloc.unit_rate))).quantize(Decimal("0.01"))
+            total_return_amount += restore_amt
+            db.add(
+                MaterialIssueAllocation(
+                    issue_id=ret_issue.id,
+                    batch_id=batch.id,
+                    allocated_quantity=restore_qty,
+                    unit_rate=orig_alloc.unit_rate,
+                    total_amount=restore_amt,
+                )
+            )
+            remaining_to_restore -= restore_qty
+
+    stmt_val = (
+        select(ProjectMaterialValuation)
+        .where(
+            and_(
+                ProjectMaterialValuation.project_id == project_id,
+                ProjectMaterialValuation.material_master_id == material.material_master_id,
+            )
+        )
+        .with_for_update()
+    )
+    val = (await db.execute(stmt_val)).scalar_one_or_none()
+
+    if remaining_to_restore > Decimal("0.000"):
+        fallback_rate = (
+            val.current_moving_weighted_average_rate
+            if val and val.current_moving_weighted_average_rate > Decimal("0.00")
+            else (material.purchase_rate or Decimal("0.00"))
+        )
+        fallback_amt = (remaining_to_restore * fallback_rate).quantize(Decimal("0.01"))
+        total_return_amount += fallback_amt
+
+        ret_batch = StockBatch(
+            batch_number=f"RET-{return_number}",
+            project_id=project_id,
+            material_master_id=material.material_master_id,
+            supplier_id=material.supplier_id,
+            initial_quantity=remaining_to_restore,
+            current_balance=remaining_to_restore,
+            purchase_rate=fallback_rate,
+            receipt_date=datetime.utcnow(),
+            batch_source="RETURN",
+            status="ACTIVE",
+        )
+        db.add(ret_batch)
+        await db.flush()
+        db.add(
+            MaterialIssueAllocation(
+                issue_id=ret_issue.id,
+                batch_id=ret_batch.id,
+                allocated_quantity=remaining_to_restore,
+                unit_rate=fallback_rate,
+                total_amount=fallback_amt,
+            )
+        )
+
+    # Restore site Material stock
+    material.remaining_stock += quantity
+    material.quantity_used = max(Decimal("0.000"), (material.quantity_used or Decimal("0.000")) - quantity)
+
+    # Restore Ind AS 2 Moving Weighted Average valuation
+    if val:
+        val.total_purchased_quantity += quantity
+        val.total_purchased_amount += total_return_amount
+        if val.total_purchased_quantity > Decimal("0.000"):
+            val.current_moving_weighted_average_rate = (
+                val.total_purchased_amount / val.total_purchased_quantity
+            ).quantize(Decimal("0.01"))
+        val.last_recalculated_at = datetime.utcnow()
+
+    eff_rate = (total_return_amount / quantity).quantize(Decimal("0.01")) if quantity > Decimal("0.000") else Decimal("0.00")
+
+    db.add(
+        MaterialTransaction(
+            material_id=material.id,
+            project_id=project_id,
+            boq_item_id=boq_item_id,
+            type=TransactionType.ADJUSTMENT,
+            issue_type=IssueType.SITE,
+            quantity=quantity,
+            rate=eff_rate,
+            total_amount=total_return_amount,
+            reference_id=ret_issue.issue_number,
+            remarks=remarks,
+        )
+    )
+    db.add(
+        MaterialLedger(
+            material_id=material.id,
+            project_id=project_id,
+            boq_item_id=boq_item_id,
+            type=TransactionType.ADJUSTMENT,
+            issue_type=IssueType.SITE,
+            quantity=quantity,
+            rate=eff_rate,
+            total_amount=total_return_amount,
+            reference_id=ret_issue.issue_number,
+            remarks=remarks,
+        )
+    )
+    await db.flush()
+
+    if boq_item_id is not None:
+        from app.utils.boq_calc import recalculate_boq_actuals
+        try:
+            await recalculate_boq_actuals(db, boq_id=boq_item_id, lock=True)
+        except Exception as exc:
+            logger.warning(f"Could not recalculate BOQ {boq_item_id} actuals on return: {exc}")
+
+    await notify_company_stakeholders(
+        db=db,
+        company_id=company_id,
+        project_id=project_id,
+        actor_id=user_id,
+        title=f"Material Returned to Store: {ret_issue.issue_number}",
+        message=f"MRN {ret_issue.issue_number} of {quantity} units for {material.material_name} returned to store.",
+        type="info",
+        link=f"/inventory/issues/{ret_issue.id}",
+    )
+
+    await db.commit()
+    await db.refresh(ret_issue)
+    return ret_issue
+
+
 async def get_material_issue(
     db: AsyncSession,
     issue_id: int,

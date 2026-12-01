@@ -10081,6 +10081,42 @@ async def view_document(
 site_request_router = APIRouter(prefix="/site-requests", tags=["Site Requests"])
 
 
+async def _validate_sr_material_and_boq(
+    db: AsyncSession,
+    *,
+    project: m.Project,
+    material_master_id: Optional[int],
+    boq_item_id: Optional[int],
+    unit_val: Optional[str],
+) -> Optional[str]:
+    """Validate MaterialMaster & BOQ ownership for a SiteRequest header or line item and resolve unit."""
+    resolved_unit = unit_val
+    if material_master_id is not None:
+        from app.models.master_data import MaterialMaster, Unit
+
+        mm = await db.get(MaterialMaster, material_master_id)
+        if not mm or not mm.is_active:
+            raise ValidationError(f"Material Master {material_master_id} not found or inactive")
+        if mm.company_id is not None and mm.company_id != project.company_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: Material Master belongs to a different company",
+            )
+        if not resolved_unit and mm.unit_id:
+            unit_obj = await db.get(Unit, mm.unit_id)
+            if unit_obj:
+                resolved_unit = unit_obj.name
+
+    if boq_item_id is not None:
+        from app.models.boq import BOQ
+
+        boq_item = await db.get(BOQ, boq_item_id)
+        if not boq_item or boq_item.project_id != project.id:
+            raise ValidationError(f"BOQ Item {boq_item_id} not found for this project")
+
+    return resolved_unit
+
+
 @site_request_router.post("", response_model=s.SiteRequestOut)
 async def create_request(
     payload: s.SiteRequestCreate,
@@ -10088,28 +10124,50 @@ async def create_request(
     db: AsyncSession = Depends(get_db_session),
 ):
     project = await _get_scoped_project(db, payload.project_id, current_user, load_relations=False)
-    data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
 
-    if payload.material_master_id is not None:
-        from app.models.master_data import MaterialMaster, Unit
-        mm = await db.get(MaterialMaster, payload.material_master_id)
-        if not mm or not mm.is_active:
-            raise ValidationError(f"Material Master {payload.material_master_id} not found or inactive")
-        if mm.company_id is not None and mm.company_id != project.company_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Forbidden: Material Master belongs to a different company",
-            )
-        if not data.get("unit") and mm.unit_id:
-            unit_obj = await db.get(Unit, mm.unit_id)
-            if unit_obj:
-                data["unit"] = unit_obj.name
+    allowed_modes = {"PURCHASE", "STORE_ISSUE", "MIXED"}
+    mode = (payload.fulfillment_mode or "PURCHASE").strip().upper()
+    if mode not in allowed_modes:
+        raise ValidationError(f"Invalid fulfillment_mode '{payload.fulfillment_mode}'. Must be one of {sorted(allowed_modes)}")
 
-    if payload.boq_item_id is not None:
-        from app.models.boq import BOQ
-        boq_item = await db.get(BOQ, payload.boq_item_id)
-        if not boq_item or boq_item.project_id != project.id:
-            raise ValidationError(f"BOQ Item {payload.boq_item_id} not found for this project")
+    if payload.work_order_id is not None:
+        from app.models.work_order import WorkOrder
+
+        wo = await db.get(WorkOrder, payload.work_order_id)
+        if not wo or wo.project_id != project.id:
+            raise ValidationError(f"Work Order {payload.work_order_id} not found for this project")
+
+    data = payload.model_dump(exclude={"items"}) if hasattr(payload, "model_dump") else payload.dict(exclude={"items"})
+    data["fulfillment_mode"] = mode
+    data["unit"] = await _validate_sr_material_and_boq(
+        db,
+        project=project,
+        material_master_id=payload.material_master_id,
+        boq_item_id=payload.boq_item_id,
+        unit_val=data.get("unit"),
+    )
+
+    validated_items: list[dict] = []
+    for item in payload.items or []:
+        resolved_item_unit = await _validate_sr_material_and_boq(
+            db,
+            project=project,
+            material_master_id=item.material_master_id,
+            boq_item_id=item.boq_item_id or payload.boq_item_id,
+            unit_val=item.unit,
+        )
+        validated_items.append(
+            {
+                "material_master_id": item.material_master_id,
+                "boq_item_id": item.boq_item_id or payload.boq_item_id,
+                "description": item.description or payload.description,
+                "quantity": item.quantity,
+                "unit": resolved_item_unit,
+            }
+        )
+
+    if validated_items and data.get("quantity") is None:
+        data["quantity"] = float(sum(i["quantity"] for i in validated_items))
 
     obj = m.SiteRequest(
         **data,
@@ -10118,8 +10176,24 @@ async def create_request(
     )
 
     db.add(obj)
+    await db.flush()
+
+    for v_item in validated_items:
+        db.add(
+            m.SiteRequestItem(
+                site_request_id=obj.id,
+                material_master_id=v_item["material_master_id"],
+                boq_item_id=v_item["boq_item_id"],
+                description=v_item["description"],
+                quantity=v_item["quantity"],
+                unit=v_item["unit"],
+                fulfilled_quantity=0.0,
+                status="Pending",
+            )
+        )
+
     await db.commit()
-    await db.refresh(obj)
+    await db.refresh(obj, attribute_names=["items"])
     return obj
 
 
@@ -10179,8 +10253,7 @@ async def convert_site_request_to_po(
 ):
     """
     Converts an Approved Material Site Request (Indent) into a formal Purchase Order.
-    Automatically links project_id, boq_item_id, material_master_id, and enforces
-    BOQ budget and BOM quantity limits.
+    Supports both single-item legacy SiteRequests and multi-item SiteRequestItems.
     """
     from app.schemas.inventory_workflow import PurchaseOrderOut
     from app.services.po_service import create_purchase_order
@@ -10190,36 +10263,271 @@ async def convert_site_request_to_po(
         raise ValidationError(
             f"Only 'Approved' site requests can be converted to a Purchase Order (current status: '{obj.status}')."
         )
-    if obj.material_master_id is None:
-        raise ValidationError(
-            "Site Request must have a linked 'material_master_id' to be converted into a Purchase Order."
-        )
 
     project = await db.get(m.Project, obj.project_id)
-    qty = payload.quantity if payload.quantity is not None else Decimal(str(obj.quantity or 0))
-    if qty <= Decimal("0.000"):
-        raise ValidationError("Purchase Order quantity must be greater than zero")
+    sr_items = list(obj.items or [])
+    po_items_payload: list[dict] = []
+    converted_item_ids: list[int] = []
+    resolved_boq_id = obj.boq_item_id
 
-    po = await create_purchase_order(
-        db=db,
-        company_id=project.company_id if project else current_user.company_id,
-        user_id=current_user.id,
-        supplier_id=payload.supplier_id,
-        items=[
+    if sr_items:
+        rate_map_by_id = {
+            r.site_request_item_id: r for r in (payload.items or []) if r.site_request_item_id is not None
+        }
+        rate_map_by_mm = {
+            r.material_master_id: r for r in (payload.items or []) if r.material_master_id is not None
+        }
+        pending_items = [it for it in sr_items if it.status == "Pending"]
+        if not pending_items:
+            raise ValidationError("No pending items remaining in this Site Request to convert to PO.")
+
+        for sr_item in pending_items:
+            if sr_item.material_master_id is None:
+                raise ValidationError(
+                    f"Site Request item #{sr_item.id} must have a linked 'material_master_id' to convert to PO."
+                )
+            rate_override = rate_map_by_id.get(sr_item.id) or rate_map_by_mm.get(sr_item.material_master_id)
+            if payload.items and rate_override is None and payload.rate is None:
+                continue
+
+            eff_rate = rate_override.rate if rate_override else payload.rate
+            if eff_rate is None or eff_rate <= Decimal("0.00"):
+                raise ValidationError(
+                    f"Rate (> 0) is required for Site Request item #{sr_item.id} (material_master_id={sr_item.material_master_id})."
+                )
+            remaining_qty = Decimal(str(sr_item.quantity)) - Decimal(str(sr_item.fulfilled_quantity or 0))
+            eff_qty = rate_override.quantity if (rate_override and rate_override.quantity is not None) else remaining_qty
+            if eff_qty <= Decimal("0.000"):
+                raise ValidationError(f"Remaining quantity for Site Request item #{sr_item.id} must be greater than zero.")
+
+            if resolved_boq_id is None and sr_item.boq_item_id is not None:
+                resolved_boq_id = sr_item.boq_item_id
+
+            po_items_payload.append(
+                {
+                    "material_master_id": sr_item.material_master_id,
+                    "quantity": eff_qty,
+                    "rate": eff_rate,
+                    "unit": sr_item.unit,
+                }
+            )
+            converted_item_ids.append(sr_item.id)
+
+        if not po_items_payload:
+            raise ValidationError("No matching Site Request items selected for PO conversion.")
+    else:
+        if obj.material_master_id is None:
+            raise ValidationError(
+                "Site Request must have a linked 'material_master_id' to be converted into a Purchase Order."
+            )
+        if payload.rate is None or payload.rate <= Decimal("0.00"):
+            raise ValidationError("Rate (> 0) is required to convert Site Request to PO.")
+        qty = payload.quantity if payload.quantity is not None else Decimal(str(obj.quantity or 0))
+        if qty <= Decimal("0.000"):
+            raise ValidationError("Purchase Order quantity must be greater than zero")
+
+        po_items_payload.append(
             {
                 "material_master_id": obj.material_master_id,
                 "quantity": qty,
                 "rate": payload.rate,
                 "unit": obj.unit,
             }
-        ],
+        )
+
+    po = await create_purchase_order(
+        db=db,
+        company_id=project.company_id if project else current_user.company_id,
+        user_id=current_user.id,
+        supplier_id=payload.supplier_id,
+        items=po_items_payload,
         project_id=obj.project_id,
         is_company_wide=False,
-        boq_item_id=obj.boq_item_id,
+        boq_item_id=resolved_boq_id,
         site_request_id=obj.id,
         po_number=payload.po_number,
     )
+
+    if converted_item_ids:
+        for sr_item in (
+            await db.execute(select(m.SiteRequestItem).where(m.SiteRequestItem.id.in_(converted_item_ids)))
+        ).scalars().all():
+            sr_item.fulfilled_quantity = sr_item.quantity
+            sr_item.status = "Converted"
+        await db.commit()
+
     return PurchaseOrderOut.model_validate(po)
+
+
+@site_request_router.post("/{id}/fulfill-from-store")
+async def fulfill_site_request_from_store(
+    id: int,
+    payload: s.SiteRequestFulfillFromStore = s.SiteRequestFulfillFromStore(),
+    current_user: User = Depends(require_permission("outward.create")),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """
+    Fulfills an Approved Material Site Request directly from existing site inventory (Store Issue / MIN)
+    without creating a Purchase Order. Supports both single-item and multi-item SiteRequests.
+    """
+    from app.models.material import Material
+    from app.schemas.inventory_workflow import MaterialIssueOut
+    from app.services.outward_service import create_material_issue
+
+    obj = await _get_scoped_site_request(db, id, current_user, for_update=True)
+    if obj.status != "Approved":
+        raise ValidationError(
+            f"Only 'Approved' site requests can be fulfilled from store (current status: '{obj.status}')."
+        )
+
+    project = await db.get(m.Project, obj.project_id)
+    company_id = project.company_id if project else current_user.company_id
+    eff_work_order_id = payload.work_order_id or obj.work_order_id
+    eff_issue_type = "SUBCONTRACTOR_ISSUE" if (eff_work_order_id or payload.contractor_id) else "SITE_CONSUMPTION"
+
+    sr_items = list(obj.items or [])
+    dispatch_plan: list[dict] = []
+
+    if sr_items:
+        item_overrides = {
+            ovr.site_request_item_id: ovr
+            for ovr in (payload.items or [])
+            if ovr.site_request_item_id is not None
+        }
+        pending_items = [it for it in sr_items if it.status in ("Pending", "Partially Fulfilled")]
+        if not pending_items:
+            raise ValidationError("No pending items remaining in this Site Request to fulfill from store.")
+
+        for sr_item in pending_items:
+            ovr = item_overrides.get(sr_item.id)
+            if payload.items and ovr is None:
+                continue
+            if sr_item.material_master_id is None and (ovr is None or ovr.material_id is None):
+                raise ValidationError(
+                    f"Site Request item #{sr_item.id} requires 'material_master_id' (or explicit material_id) to issue from store."
+                )
+            rem_qty = Decimal(str(sr_item.quantity)) - Decimal(str(sr_item.fulfilled_quantity or 0))
+            issue_qty = ovr.quantity if (ovr and ovr.quantity is not None) else rem_qty
+            if issue_qty <= Decimal("0.000"):
+                raise ValidationError(f"Issue quantity for item #{sr_item.id} must be greater than zero.")
+            dispatch_plan.append(
+                {
+                    "sr_item_id": sr_item.id,
+                    "material_master_id": sr_item.material_master_id,
+                    "material_id": ovr.material_id if ovr else None,
+                    "boq_item_id": sr_item.boq_item_id or obj.boq_item_id,
+                    "quantity": issue_qty,
+                    "total_item_qty": Decimal(str(sr_item.quantity)),
+                    "prev_fulfilled": Decimal(str(sr_item.fulfilled_quantity or 0)),
+                }
+            )
+    else:
+        ovr = payload.items[0] if payload.items else None
+        if obj.material_master_id is None and (ovr is None or ovr.material_id is None):
+            raise ValidationError(
+                "Site Request must have 'material_master_id' (or provide material_id) to fulfill from store."
+            )
+        issue_qty = ovr.quantity if (ovr and ovr.quantity is not None) else Decimal(str(obj.quantity or 0))
+        if issue_qty <= Decimal("0.000"):
+            raise ValidationError("Issue quantity must be greater than zero.")
+        dispatch_plan.append(
+            {
+                "sr_item_id": None,
+                "material_master_id": obj.material_master_id,
+                "material_id": ovr.material_id if ovr else None,
+                "boq_item_id": obj.boq_item_id,
+                "quantity": issue_qty,
+                "total_item_qty": Decimal(str(obj.quantity or 0)),
+                "prev_fulfilled": Decimal("0"),
+            }
+        )
+
+    if not dispatch_plan:
+        raise ValidationError("No items resolved for store fulfillment.")
+
+    # Pre-validate all site Material rows & available stock BEFORE dispatching any issue
+    stock_by_mat_id: dict[int, Decimal] = {}
+    for plan in dispatch_plan:
+        mat = None
+        if plan["material_id"] is not None:
+            mat = await db.scalar(
+                select(Material).where(
+                    Material.id == plan["material_id"],
+                    Material.project_id == obj.project_id,
+                    Material.is_deleted == False,
+                )
+            )
+        else:
+            mat = await db.scalar(
+                select(Material)
+                .where(
+                    Material.project_id == obj.project_id,
+                    Material.material_master_id == plan["material_master_id"],
+                    Material.is_deleted == False,
+                )
+                .order_by(Material.remaining_stock.desc())
+            )
+        if not mat:
+            raise ValidationError(
+                f"Material (master_id={plan['material_master_id']}) not found in Project #{obj.project_id} store inventory."
+            )
+        available = stock_by_mat_id.get(mat.id, Decimal(str(mat.remaining_stock)))
+        if available < plan["quantity"]:
+            raise ValidationError(
+                f"Insufficient store stock for '{mat.material_name}'. Available: {available}, Requested: {plan['quantity']}"
+            )
+        stock_by_mat_id[mat.id] = available - plan["quantity"]
+        plan["resolved_material_id"] = mat.id
+
+    sr_id = obj.id
+    sr_project_id = obj.project_id
+    issued_records = []
+
+    for plan in dispatch_plan:
+        issue = await create_material_issue(
+            db=db,
+            company_id=company_id,
+            user_id=current_user.id,
+            project_id=sr_project_id,
+            material_id=plan["resolved_material_id"],
+            quantity=plan["quantity"],
+            issue_type=eff_issue_type,
+            issued_to=payload.issued_to,
+            contractor_id=payload.contractor_id,
+            work_order_id=eff_work_order_id,
+            boq_item_id=plan["boq_item_id"],
+            remarks=payload.remarks or f"Fulfilled from Site Request #{sr_id}",
+        )
+        issued_records.append(MaterialIssueOut.model_validate(issue))
+
+        if plan["sr_item_id"] is not None:
+            sr_item_db = await db.get(m.SiteRequestItem, plan["sr_item_id"])
+            if sr_item_db:
+                new_fulfilled = plan["prev_fulfilled"] + plan["quantity"]
+                sr_item_db.fulfilled_quantity = float(new_fulfilled)
+                sr_item_db.status = "Issued" if new_fulfilled >= plan["total_item_qty"] else "Partially Fulfilled"
+
+    sr_db = await db.get(m.SiteRequest, sr_id)
+    if sr_db:
+        await db.refresh(sr_db, attribute_names=["items"])
+        if sr_db.items:
+            all_done = all(it.status in ("Issued", "Converted") for it in sr_db.items)
+            if all_done:
+                sr_db.status = "Fulfilled"
+        else:
+            sr_db.status = "Fulfilled"
+        await db.commit()
+        final_status = sr_db.status
+    else:
+        final_status = "Fulfilled"
+
+    return {
+        "message": "Site request fulfilled from store",
+        "site_request_id": sr_id,
+        "status": final_status,
+        "issues_count": len(issued_records),
+        "issues": issued_records,
+    }
 
 
 router.include_router(milestones_router)

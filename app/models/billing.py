@@ -38,6 +38,8 @@ class RABill(Base, TimestampMixin):
 
     gross_amount = Column(DECIMAL(18, 2), nullable=False)
     deductions = Column(DECIMAL(18, 2), default=0)
+    material_deduction = Column(DECIMAL(18, 2), nullable=True, default=0)
+    other_deduction = Column(DECIMAL(18, 2), nullable=True, default=0)
     net_amount = Column(DECIMAL(18, 2), nullable=False)
 
     gst_percent = Column(DECIMAL(5, 2), default=0)

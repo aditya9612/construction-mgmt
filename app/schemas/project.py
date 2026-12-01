@@ -1258,16 +1258,41 @@ class DrawingFolderOut(BaseSchema):
 # ===================== CREATE =====================
 
 
+class SiteRequestItemCreate(BaseSchema):
+    material_master_id: Optional[int] = None
+    boq_item_id: Optional[int] = None
+    description: Optional[str] = None
+    quantity: float = Field(..., gt=0)
+    unit: Optional[str] = None
+
+
+class SiteRequestItemOut(BaseSchema):
+    id: int
+    site_request_id: int
+    material_master_id: Optional[int] = None
+    boq_item_id: Optional[int] = None
+    description: Optional[str] = None
+    quantity: float
+    unit: Optional[str] = None
+    fulfilled_quantity: float = 0.0
+    status: str = "Pending"
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class SiteRequestCreate(BaseSchema):
     project_id: int
     request_type: SiteRequestType
     description: str
-    quantity: float = Field(..., ge=0)
+    quantity: Optional[float] = Field(default=None, ge=0)
     material_master_id: Optional[int] = None
     boq_item_id: Optional[int] = None
     unit: Optional[str] = None
     required_date: Optional[dt_date] = None
     remarks: Optional[str] = None
+    fulfillment_mode: Optional[str] = "PURCHASE"  # PURCHASE / STORE_ISSUE / MIXED
+    work_order_id: Optional[int] = None
+    items: Optional[List[SiteRequestItemCreate]] = None
 
     @field_validator("description")
     def validate_description(cls, v):
@@ -1275,8 +1300,14 @@ class SiteRequestCreate(BaseSchema):
 
     @model_validator(mode="after")
     def validate_material_quantity(self):
-        if self.request_type == SiteRequestType.MATERIAL and self.quantity <= 0:
-            raise ValueError("Quantity must be greater than 0 for Material requests")
+        if self.items:
+            if self.quantity is None:
+                self.quantity = float(sum(item.quantity for item in self.items))
+        else:
+            if self.quantity is None:
+                raise ValueError("quantity is required when items list is not provided")
+            if self.request_type == SiteRequestType.MATERIAL and self.quantity <= 0:
+                raise ValueError("Quantity must be greater than 0 for Material requests")
         return self
 
 
@@ -1287,11 +1318,33 @@ class SiteRequestAction(BaseSchema):
     remarks: Optional[str] = None
 
 
-class SiteRequestConvertToPO(BaseSchema):
-    supplier_id: int
+class SiteRequestConvertItemRate(BaseSchema):
+    site_request_item_id: Optional[int] = None
+    material_master_id: Optional[int] = None
     rate: Decimal = Field(..., gt=Decimal("0.00"))
     quantity: Optional[Decimal] = Field(default=None, gt=Decimal("0.000"))
+
+
+class SiteRequestConvertToPO(BaseSchema):
+    supplier_id: int
+    rate: Optional[Decimal] = Field(default=None, gt=Decimal("0.00"))
+    quantity: Optional[Decimal] = Field(default=None, gt=Decimal("0.000"))
     po_number: Optional[str] = None
+    items: Optional[List[SiteRequestConvertItemRate]] = None
+
+
+class SiteRequestFulfillItem(BaseSchema):
+    site_request_item_id: Optional[int] = None
+    material_id: Optional[int] = None
+    quantity: Optional[Decimal] = Field(default=None, gt=Decimal("0.000"))
+
+
+class SiteRequestFulfillFromStore(BaseSchema):
+    work_order_id: Optional[int] = None
+    contractor_id: Optional[int] = None
+    issued_to: Optional[str] = None
+    remarks: Optional[str] = None
+    items: Optional[List[SiteRequestFulfillItem]] = None
 
 
 # ===================== OUTPUT =====================
@@ -1308,9 +1361,12 @@ class SiteRequestOut(BaseSchema):
     unit: Optional[str] = None
     required_date: Optional[dt_date] = None
     remarks: Optional[str] = None
+    fulfillment_mode: Optional[str] = "PURCHASE"
+    work_order_id: Optional[int] = None
     requested_by: int
     approved_by: Optional[int]
     status: SiteRequestStatus
+    items: List[SiteRequestItemOut] = []
 
     class Config:
         from_attributes = True

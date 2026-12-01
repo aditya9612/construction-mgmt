@@ -294,6 +294,11 @@ class MaterialIssue(Base, TimestampMixin):
         ForeignKey("boq_items.id"),
         nullable=True,
     )
+    parent_issue_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("material_issues.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     idempotency_key: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     status: Mapped[str] = mapped_column(
         String(50),
@@ -309,6 +314,7 @@ class MaterialIssue(Base, TimestampMixin):
     material = relationship("Material", lazy="selectin")
     contractor = relationship("Contractor", lazy="selectin")
     work_order = relationship("WorkOrder", lazy="selectin")
+    parent_issue = relationship("MaterialIssue", remote_side=[id], lazy="selectin")
     created_by = relationship("User", foreign_keys=[created_by_id], lazy="selectin")
 
     allocations = relationship(

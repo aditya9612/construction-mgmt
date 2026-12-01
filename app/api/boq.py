@@ -2092,7 +2092,24 @@ async def get_boq_yield_analysis(
             .group_by(MaterialIssue.material_master_id)
         )
     ).all()
-    issued_by_master = {mm_id: Decimal(str(qty)) for mm_id, qty in issued_rows}
+    returned_rows = (
+        await db.execute(
+            select(
+                MaterialIssue.material_master_id,
+                func.coalesce(func.sum(MaterialIssue.quantity), Decimal("0.000")),
+            )
+            .where(
+                MaterialIssue.boq_item_id == boq_id,
+                MaterialIssue.status == "RETURNED",
+            )
+            .group_by(MaterialIssue.material_master_id)
+        )
+    ).all()
+    returned_by_master = {mm_id: Decimal(str(qty)) for mm_id, qty in returned_rows}
+    issued_by_master = {
+        mm_id: max(Decimal("0.000"), Decimal(str(qty)) - returned_by_master.get(mm_id, Decimal("0.000")))
+        for mm_id, qty in issued_rows
+    }
 
     po_rows = (
         await db.execute(

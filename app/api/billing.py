@@ -1,7 +1,7 @@
 from typing import Optional
 from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select, func
+from sqlalchemy import select, func, case
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import date
@@ -182,7 +182,19 @@ async def create_ra_bill(
 
     gross = payload.quantity * payload.rate
 
-    effective_deductions = payload.deductions
+    if payload.material_deduction is not None or payload.other_deduction is not None:
+        mat_ded = payload.material_deduction or Decimal("0.00")
+        oth_ded = (
+            payload.other_deduction
+            if payload.other_deduction is not None
+            else max(Decimal("0.00"), payload.deductions - mat_ded)
+        )
+        effective_deductions = mat_ded + oth_ded
+    else:
+        mat_ded = Decimal("0.00")
+        oth_ded = payload.deductions
+        effective_deductions = payload.deductions
+
     if effective_deductions > gross:
         raise ValidationError("Deductions cannot exceed gross")
 
@@ -191,7 +203,9 @@ async def create_ra_bill(
         unrecovered = recovery["unrecovered_material_cost"]
         if unrecovered > Decimal("0.00"):
             remaining_capacity = max(Decimal("0.00"), gross - effective_deductions)
-            effective_deductions = effective_deductions + min(unrecovered, remaining_capacity)
+            auto_mat_ded = min(unrecovered, remaining_capacity)
+            mat_ded = mat_ded + auto_mat_ded
+            effective_deductions = effective_deductions + auto_mat_ded
 
     net = gross - effective_deductions
     gst_amount = (net * payload.gst_percent) / 100
@@ -199,10 +213,14 @@ async def create_ra_bill(
 
     # ================= Create RA Bill =================
 
-    bill_data = payload.model_dump(exclude={"auto_deduct_materials", "deductions"})
+    bill_data = payload.model_dump(
+        exclude={"auto_deduct_materials", "deductions", "material_deduction", "other_deduction"}
+    )
     obj = RABill(
         **bill_data,
         deductions=effective_deductions,
+        material_deduction=mat_ded,
+        other_deduction=oth_ded,
         gross_amount=gross,
         net_amount=net,
         total_amount=total,
@@ -515,6 +533,12 @@ async def update_ra_bill(
     for k, v in data.items():
         setattr(obj, k, v)
 
+    if ("material_deduction" in data or "other_deduction" in data) and "deductions" not in data:
+        obj.deductions = Decimal(str(obj.material_deduction or 0)) + Decimal(str(obj.other_deduction or 0))
+    elif "deductions" in data and "material_deduction" not in data and "other_deduction" not in data:
+        mat_part = Decimal(str(obj.material_deduction or 0))
+        obj.other_deduction = max(Decimal("0.00"), Decimal(str(obj.deductions or 0)) - mat_part)
+
     # ================= Recalculate Amount =================
 
     gross = obj.quantity * obj.rate
@@ -716,7 +740,7 @@ async def _compute_work_order_material_recovery(
     db: AsyncSession,
     work_order_id: int,
 ) -> dict:
-    """Shared helper to compute issued material costs and unrecovered balance for a Work Order."""
+    """Shared helper to compute net issued material costs (issued - returned) and unrecovered balance for a Work Order."""
     from app.models.inventory import MaterialIssue
 
     stmt_issues = (
@@ -727,44 +751,68 @@ async def _compute_work_order_material_recovery(
         )
         .where(
             MaterialIssue.work_order_id == work_order_id,
-            MaterialIssue.status == "ISSUED",
+            MaterialIssue.status.in_(["ISSUED", "RETURNED"]),
         )
     )
-    issues = (await db.execute(stmt_issues)).scalars().all()
+    records = (await db.execute(stmt_issues)).scalars().all()
 
-    total_issued_material_cost = Decimal("0.00")
+    gross_issued_material_cost = Decimal("0.00")
+    total_returned_material_cost = Decimal("0.00")
     detailed_materials = []
+    returned_materials = []
 
-    for issue in issues:
-        issue_amount = sum(
-            (alloc.total_amount for alloc in issue.allocations),
+    for rec in records:
+        rec_amount = sum(
+            (alloc.total_amount for alloc in rec.allocations),
             Decimal("0.00"),
         )
-        total_issued_material_cost += issue_amount
-        mat_name = issue.material.material_name if issue.material else f"Material #{issue.material_id}"
-        detailed_materials.append({
-            "issue_id": issue.id,
-            "issue_number": issue.issue_number,
-            "material_id": issue.material_id,
+        mat_name = rec.material.material_name if rec.material else f"Material #{rec.material_id}"
+        entry = {
+            "issue_id": rec.id,
+            "issue_number": rec.issue_number,
+            "material_id": rec.material_id,
             "material_name": mat_name,
-            "quantity": float(issue.quantity),
-            "amount": float(issue_amount),
-            "issued_at": issue.created_at.isoformat() if issue.created_at else None,
-        })
+            "quantity": float(rec.quantity),
+            "amount": float(rec_amount),
+            "status": rec.status,
+            "timestamp": rec.created_at.isoformat() if rec.created_at else None,
+        }
+        if rec.status == "RETURNED":
+            total_returned_material_cost += rec_amount
+            returned_materials.append(entry)
+        else:
+            gross_issued_material_cost += rec_amount
+            detailed_materials.append(entry)
 
-    stmt_deductions = select(func.coalesce(func.sum(RABill.deductions), Decimal("0.00"))).where(
+    net_issued_material_cost = max(Decimal("0.00"), gross_issued_material_cost - total_returned_material_cost)
+
+    stmt_deductions = select(
+        func.coalesce(
+            func.sum(
+                case(
+                    (RABill.material_deduction.isnot(None), RABill.material_deduction),
+                    else_=RABill.deductions,
+                )
+            ),
+            Decimal("0.00"),
+        )
+    ).where(
         RABill.work_order_id == work_order_id,
         RABill.status != "Rejected",
     )
     already_deducted = await db.scalar(stmt_deductions) or Decimal("0.00")
-    unrecovered = max(Decimal("0.00"), total_issued_material_cost - already_deducted)
+    unrecovered = max(Decimal("0.00"), net_issued_material_cost - already_deducted)
 
     return {
-        "total_material_issued_cost": total_issued_material_cost,
+        "gross_material_issued_cost": gross_issued_material_cost,
+        "total_material_returned_cost": total_returned_material_cost,
+        "total_material_issued_cost": net_issued_material_cost,
         "already_deducted_in_bills": already_deducted,
         "unrecovered_material_cost": unrecovered,
-        "total_issues_count": len(issues),
+        "total_issues_count": len(detailed_materials),
+        "total_returns_count": len(returned_materials),
         "issued_materials": detailed_materials,
+        "returned_materials": returned_materials,
     }
 
 
@@ -776,8 +824,8 @@ async def get_work_order_material_recovery_summary(
 ):
     """
     Computes unrecovered material cost for a contractor's Work Order.
-    Aggregates all MaterialIssue records linked to this work_order_id,
-    subtracts existing deductions across active RA Bills, and returns
+    Aggregates issued MaterialIssue records minus Material Returns,
+    subtracts material deductions across active RA Bills, and returns
     the suggested net deduction for upcoming billing.
     """
     from app.models.work_order import WorkOrder
@@ -795,12 +843,16 @@ async def get_work_order_material_recovery_summary(
         "work_order_number": work_order.work_order_number,
         "contractor_id": work_order.contractor_id,
         "project_id": work_order.project_id,
+        "gross_material_issued_cost": float(recovery["gross_material_issued_cost"]),
+        "total_material_returned_cost": float(recovery["total_material_returned_cost"]),
         "total_material_issued_cost": float(recovery["total_material_issued_cost"]),
         "already_deducted_in_bills": float(recovery["already_deducted_in_bills"]),
         "unrecovered_material_cost": float(recovery["unrecovered_material_cost"]),
         "suggested_deduction": float(recovery["unrecovered_material_cost"]),
         "total_issues_count": recovery["total_issues_count"],
+        "total_returns_count": recovery["total_returns_count"],
         "issued_materials": recovery["issued_materials"],
+        "returned_materials": recovery["returned_materials"],
     }
 
 

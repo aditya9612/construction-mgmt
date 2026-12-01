@@ -184,6 +184,7 @@ class SiteRequestStatus(str, Enum):
     APPROVED = "Approved"
     REJECTED = "Rejected"
     CONVERTED = "Converted"
+    FULFILLED = "Fulfilled"
 
 
 class SiteRequestType(str, Enum):
