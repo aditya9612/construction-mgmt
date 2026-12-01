@@ -1330,6 +1330,7 @@ class SiteRequestConvertToPO(BaseSchema):
     rate: Optional[Decimal] = Field(default=None, gt=Decimal("0.00"))
     quantity: Optional[Decimal] = Field(default=None, gt=Decimal("0.000"))
     po_number: Optional[str] = None
+    overrun_reason: Optional[str] = Field(default=None, max_length=500)
     items: Optional[List[SiteRequestConvertItemRate]] = None
 
 

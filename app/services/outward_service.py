@@ -42,6 +42,68 @@ from app.utils.helpers import (
 )
 
 
+async def _validate_outward_boq_bom_overrun_remarks(
+    db: AsyncSession,
+    boq_item_id: int,
+    material_master_id: Optional[int],
+    material_name: str,
+    issue_qty: Decimal,
+    remarks: Optional[str],
+) -> bool:
+    """
+    Requires non-empty `remarks` when issuing material beyond the configured BOQ BOM cap.
+    Returns True if the issue exceeds the BOM cap (with valid remarks), else False.
+    """
+    if material_master_id is None:
+        return False
+
+    from app.models.boq import BOQMaterialEstimate
+
+    bom_est = (
+        await db.execute(
+            select(BOQMaterialEstimate).where(
+                and_(
+                    BOQMaterialEstimate.boq_item_id == boq_item_id,
+                    BOQMaterialEstimate.material_master_id == material_master_id,
+                )
+            )
+        )
+    ).scalar_one_or_none()
+    if not bom_est or (bom_est.total_estimated_quantity or Decimal("0.000")) <= Decimal("0.000"):
+        return False
+
+    issued_sum = await db.scalar(
+        select(func.coalesce(func.sum(MaterialIssue.quantity), Decimal("0.000"))).where(
+            MaterialIssue.boq_item_id == boq_item_id,
+            MaterialIssue.material_master_id == material_master_id,
+            MaterialIssue.status == "ISSUED",
+        )
+    ) or Decimal("0.000")
+    returned_sum = await db.scalar(
+        select(func.coalesce(func.sum(MaterialIssue.quantity), Decimal("0.000"))).where(
+            MaterialIssue.boq_item_id == boq_item_id,
+            MaterialIssue.material_master_id == material_master_id,
+            MaterialIssue.status == "RETURNED",
+        )
+    ) or Decimal("0.000")
+
+    net_issued = max(Decimal("0.000"), Decimal(str(issued_sum)) - Decimal(str(returned_sum)))
+    projected = net_issued + issue_qty
+    bom_limit = Decimal(str(bom_est.total_estimated_quantity))
+
+    if projected > bom_limit:
+        if not remarks or not remarks.strip():
+            raise AppError(
+                status_code=400,
+                message=(
+                    f"Material issue quantity ({projected}) for '{material_name}' exceeds BOQ BOM limit ({bom_limit}). "
+                    f"Please provide 'remarks' explaining the reason for excess usage/wastage."
+                ),
+            )
+        return True
+    return False
+
+
 async def generate_issue_number(db: AsyncSession) -> str:
     """Generates an atomic unique MIN number."""
     return await allocate_material_code(db, prefix="MIN", padding=5)
@@ -157,6 +219,18 @@ async def create_material_issue(
             ),
         )
 
+    clean_remarks = remarks.strip() if remarks and remarks.strip() else None
+    is_bom_overrun = False
+    if boq_item_id is not None:
+        is_bom_overrun = await _validate_outward_boq_bom_overrun_remarks(
+            db=db,
+            boq_item_id=boq_item_id,
+            material_master_id=material.material_master_id,
+            material_name=material.material_name,
+            issue_qty=quantity,
+            remarks=clean_remarks,
+        )
+
     # 4. Generate Issue Number
     issue_number = await generate_issue_number(db)
 
@@ -178,7 +252,7 @@ async def create_material_issue(
             idempotency_key=idempotency_key,
             status="ISSUED",
             created_by_id=user_id,
-            remarks=remarks,
+            remarks=clean_remarks,
         )
         db.add(issue)
         await db.flush()
@@ -308,7 +382,7 @@ async def create_material_issue(
         rate=mwa_rate,
         total_amount=mwa_total_amount,
         reference_id=issue.issue_number,
-        remarks=remarks,
+        remarks=clean_remarks,
     )
     db.add(mat_tx)
 
@@ -321,7 +395,7 @@ async def create_material_issue(
         rate=mwa_rate,
         total_amount=mwa_total_amount,
         reference_id=issue.issue_number,
-        remarks=remarks,
+        remarks=clean_remarks,
     )
     db.add(ledger_entry)
     await db.flush()
@@ -335,14 +409,15 @@ async def create_material_issue(
             logger.warning(f"Could not recalculate BOQ {boq_item_id} actuals: {exc}")
 
     # 11. Event Notifications (Area B & E)
+    overrun_note = f" [BOM Overrun Reason: {clean_remarks}]" if is_bom_overrun and clean_remarks else ""
     await notify_company_stakeholders(
         db=db,
         company_id=company_id,
         project_id=project_id,
         actor_id=user_id,
-        title=f"Material Issue Dispatched: {issue.issue_number}",
-        message=f"MIN {issue.issue_number} of {quantity} units for {material.material_name} dispatched to {issued_to or 'Site'}.",
-        type="info",
+        title=f"Material Issue Dispatched: {issue.issue_number}" + (" (BOM Limit Exceeded)" if is_bom_overrun else ""),
+        message=f"MIN {issue.issue_number} of {quantity} units for {material.material_name} dispatched to {issued_to or 'Site'}.{overrun_note}",
+        type="warning" if is_bom_overrun else "info",
         link=f"/inventory/issues/{issue.id}",
     )
     min_threshold = resolve_min_stock_threshold(material)

@@ -357,7 +357,16 @@ async def create_composite_boq(
     project: Optional[Project] = None
     if payload.project_id:
         project = await assert_project_access_masked(db, project_id=payload.project_id, current_user=current_user)
-    elif payload.project_name:
+        if payload.project_name and payload.project_name.strip():
+            if (project.project_name or "").strip().lower() != payload.project_name.strip().lower():
+                raise AppError(
+                    status_code=400,
+                    message=(
+                        f"Project mismatch: project_id {project.id} belongs to '{project.project_name}', "
+                        f"which does not match project_name '{payload.project_name.strip()}'."
+                    ),
+                )
+    elif payload.project_name and payload.project_name.strip():
         query = select(Project).where(Project.project_name == payload.project_name.strip())
         is_super = getattr(current_user, "is_super_admin", False) or getattr(current_user, "role", None) in ["Super Admin", "SuperAdmin"]
         if not is_super and current_user.company_id is not None:

@@ -45,6 +45,7 @@ class PurchaseOrderCreate(BaseModel):
     boq_item_id: Optional[int] = None
     site_request_id: Optional[int] = None
     po_number: Optional[str] = None
+    overrun_reason: Optional[str] = Field(default=None, max_length=500)
     items: List[PurchaseOrderItemCreate]
 
 
@@ -54,6 +55,7 @@ class PurchaseOrderUpdate(BaseModel):
     is_company_wide: Optional[bool] = None
     boq_item_id: Optional[int] = None
     po_number: Optional[str] = None
+    overrun_reason: Optional[str] = Field(default=None, max_length=500)
     items: Optional[List[PurchaseOrderItemCreate]] = None
     # Single-item / legacy fields:
     material_id: Optional[int] = None
@@ -81,6 +83,7 @@ class PurchaseOrderOut(BaseModel):
     total_amount: Optional[Decimal]
     approved_by_id: Optional[int]
     approved_at: Optional[datetime]
+    overrun_reason: Optional[str] = None
     items: List[PurchaseOrderItemOut] = []
 
 

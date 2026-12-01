@@ -419,6 +419,10 @@ class PurchaseOrder(Base, TimestampMixin):
         DateTime,
         nullable=True,
     )
+    overrun_reason: Mapped[Optional[str]] = mapped_column(
+        String(500),
+        nullable=True,
+    )
 
     supplier = relationship("Supplier", lazy="selectin")
     project = relationship("Project", lazy="selectin")

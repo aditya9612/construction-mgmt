@@ -12,6 +12,7 @@ from app.models.project import Project, SiteRequest
 from app.models.company import Company
 from app.models.master_data import MaterialMaster, Unit
 from app.models.inventory import GoodsReceiptNote
+from app.models.user import ActivityLog, User
 from app.services.sequence_service import allocate_material_code
 from app.services.notification_service import create_notification, notify_company_stakeholders
 from app.utils.helpers import AppError, NotFoundError
@@ -29,13 +30,19 @@ async def _validate_boq_budget_and_bom_caps(
     po_total_amount: Decimal,
     line_items: List[Dict[str, Any]],
     exclude_po_id: Optional[int] = None,
-) -> None:
+    overrun_reason: Optional[str] = None,
+) -> bool:
     """
     Validates that a Purchase Order fits within:
     1) The remaining BOQ item cost budget (BOQ.total_cost), AND
     2) Any per-material BOM estimated quantity cap (BOQMaterialEstimate.total_estimated_quantity).
+    If exceeded without `overrun_reason`, raises 400. When a valid `overrun_reason` is supplied,
+    returns True so the PO can be submitted in CREATED status for explicit Admin/PM approval.
     """
     from app.models.boq import BOQ, BOQMaterialEstimate
+
+    clean_reason = overrun_reason.strip() if overrun_reason and overrun_reason.strip() else None
+    is_overrun = False
 
     boq = await db.get(BOQ, boq_item_id)
     if not boq:
@@ -59,13 +66,16 @@ async def _validate_boq_budget_and_bom_caps(
     if boq_budget > Decimal("0.00"):
         remaining_budget = boq_budget - already_committed
         if po_total_amount > remaining_budget:
-            raise AppError(
-                status_code=400,
-                message=(
-                    f"Purchase Order total (₹{po_total_amount:.2f}) exceeds remaining BOQ budget (₹{remaining_budget:.2f}) "
-                    f"for BOQ item '{boq.item_name}'. Total Budget: ₹{boq_budget:.2f}, Already Committed: ₹{already_committed:.2f}."
-                ),
-            )
+            if clean_reason is None:
+                raise AppError(
+                    status_code=400,
+                    message=(
+                        f"Purchase Order total (₹{po_total_amount:.2f}) exceeds remaining BOQ budget (₹{remaining_budget:.2f}) "
+                        f"for BOQ item '{boq.item_name}'. Total Budget: ₹{boq_budget:.2f}, Already Committed: ₹{already_committed:.2f}. "
+                        f"Provide 'overrun_reason' to submit for approval."
+                    ),
+                )
+            is_overrun = True
 
     bom_rows = (
         await db.execute(
@@ -107,13 +117,18 @@ async def _validate_boq_budget_and_bom_caps(
             already_ordered_qty = await db.scalar(stmt_qty_ordered) or Decimal("0.000")
             remaining_qty = bom_est.total_estimated_quantity - already_ordered_qty
             if req_qty > remaining_qty:
-                raise AppError(
-                    status_code=400,
-                    message=(
-                        f"Purchase Order quantity ({req_qty}) for '{mat_name}' exceeds remaining BOQ BOM limit ({remaining_qty}) "
-                        f"for BOQ item '{boq.item_name}'. BOM Estimate: {bom_est.total_estimated_quantity}, Already Ordered: {already_ordered_qty}."
-                    ),
-                )
+                if clean_reason is None:
+                    raise AppError(
+                        status_code=400,
+                        message=(
+                            f"Purchase Order quantity ({req_qty}) for '{mat_name}' exceeds remaining BOQ BOM limit ({remaining_qty}) "
+                            f"for BOQ item '{boq.item_name}'. BOM Estimate: {bom_est.total_estimated_quantity}, Already Ordered: {already_ordered_qty}. "
+                            f"Provide 'overrun_reason' to submit for approval."
+                        ),
+                    )
+                is_overrun = True
+
+    return is_overrun
 
 
 async def create_purchase_order(
@@ -127,6 +142,7 @@ async def create_purchase_order(
     boq_item_id: Optional[int] = None,
     site_request_id: Optional[int] = None,
     po_number: Optional[str] = None,
+    overrun_reason: Optional[str] = None,
 ) -> PurchaseOrder:
     """
     Creates a multi-item Purchase Order with 100% backward compatibility
@@ -242,14 +258,17 @@ async def create_purchase_order(
             "unit": unit_name,
         })
 
-    # 4.1 P2 & Gap 5: Strict BOQ Budget & BOM Quantity Validation Check
+    # 4.1 P2 & Gap 5: Strict BOQ Budget & BOM Quantity Validation Check (optional overrun_reason allows submission for approval)
+    clean_overrun_reason = overrun_reason.strip() if overrun_reason and overrun_reason.strip() else None
+    is_overrun = False
     if boq_item_id is not None:
-        await _validate_boq_budget_and_bom_caps(
+        is_overrun = await _validate_boq_budget_and_bom_caps(
             db=db,
             boq_item_id=boq_item_id,
             project_id=project_id,
             po_total_amount=total_po_amount,
             line_items=validated_items,
+            overrun_reason=clean_overrun_reason,
         )
 
     # 4.2 Gap 4: Validate Site Request (Material Indent) linkage if provided
@@ -297,6 +316,7 @@ async def create_purchase_order(
         rate=first_item["rate"],
         quantity=total_po_quantity,
         total_amount=total_po_amount,
+        overrun_reason=clean_overrun_reason,
     )
     db.add(po)
     if site_req is not None:
@@ -318,14 +338,30 @@ async def create_purchase_order(
         )
         db.add(po_item)
 
+    if user_id and await db.scalar(select(User.id).where(User.id == user_id)):
+        db.add(
+            ActivityLog(
+                action="CREATE_PO",
+                entity="PurchaseOrder",
+                entity_id=po.id,
+                performed_by=user_id,
+                details={
+                    "po_number": po.po_number,
+                    "project_id": po.project_id,
+                    "overrun_reason": clean_overrun_reason,
+                },
+            )
+        )
+
+    overrun_note = f" [BOQ Overrun Reason: {clean_overrun_reason}]" if is_overrun and clean_overrun_reason else ""
     await notify_company_stakeholders(
         db=db,
         company_id=po.company_id,
         project_id=po.project_id,
         actor_id=user_id,
-        title=f"Purchase Order Created: {po.po_number}",
-        message=f"PO {po.po_number} with {len(items)} item(s) created by User #{user_id}.",
-        type="info",
+        title=f"Purchase Order Created: {po.po_number}" + (" (Overrun Approval Required)" if is_overrun else ""),
+        message=f"PO {po.po_number} with {len(items)} item(s) created by User #{user_id}.{overrun_note}",
+        type="warning" if is_overrun else "info",
         link=f"/procurement/po/{po.id}",
     )
 
@@ -524,6 +560,9 @@ async def update_purchase_order(
         po.is_company_wide = update_data["is_company_wide"]
     if "po_number" in update_data and update_data["po_number"]:
         po.po_number = update_data["po_number"]
+    if "overrun_reason" in update_data:
+        raw_reason = update_data["overrun_reason"]
+        po.overrun_reason = raw_reason.strip() if raw_reason and str(raw_reason).strip() else None
 
     # 3. Items updates
     if update_data.get("items") and len(update_data["items"]) > 0:
@@ -697,6 +736,7 @@ async def update_purchase_order(
             po_total_amount=po.total_amount or Decimal("0.00"),
             line_items=check_items,
             exclude_po_id=po.id,
+            overrun_reason=po.overrun_reason,
         )
 
     await db.flush()

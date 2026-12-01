@@ -70,6 +70,7 @@ async def create_po_endpoint(
         boq_item_id=payload.boq_item_id,
         site_request_id=payload.site_request_id,
         po_number=payload.po_number,
+        overrun_reason=payload.overrun_reason,
     )
     return po
 

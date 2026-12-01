@@ -10346,6 +10346,7 @@ async def convert_site_request_to_po(
         boq_item_id=resolved_boq_id,
         site_request_id=obj.id,
         po_number=payload.po_number,
+        overrun_reason=payload.overrun_reason,
     )
 
     if converted_item_ids:

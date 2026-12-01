@@ -198,6 +198,45 @@ async def get_batch_inventory(
     ]
 
 
+def _format_user_label(user_obj: Optional[User], fallback_id: Optional[int] = None) -> Optional[str]:
+    """Formats a display label for a user ORM object or falls back to User ID."""
+    if user_obj is not None:
+        return user_obj.full_name or user_obj.email or f"User {user_obj.id}"
+    return f"User {fallback_id}" if fallback_id is not None else None
+
+
+async def _fetch_user_name_map(db: AsyncSession, user_ids: set[int]) -> Dict[int, str]:
+    """Batch-resolves {user_id: display_name} without extra per-row queries."""
+    if not user_ids:
+        return {}
+    u_rows = (
+        await db.execute(select(User.id, User.full_name, User.email).where(User.id.in_(user_ids)))
+    ).all()
+    return {uid: (fname or email or f"User {uid}") for uid, fname, email in u_rows}
+
+
+async def _fetch_po_creator_map(db: AsyncSession, po_ids: List[int]) -> Dict[int, int]:
+    """Resolves {po_id: creator_user_id} from ActivityLog CREATE_PO entries."""
+    if not po_ids:
+        return {}
+    act_stmt = (
+        select(ActivityLog.entity_id, ActivityLog.performed_by)
+        .where(
+            and_(
+                ActivityLog.entity == "PurchaseOrder",
+                ActivityLog.entity_id.in_(po_ids),
+                ActivityLog.action.in_(["CREATE_PO", "CREATE"]),
+            )
+        )
+        .order_by(ActivityLog.id.asc())
+    )
+    creator_by_po: Dict[int, int] = {}
+    for ent_id, actor_id in (await db.execute(act_stmt)).all():
+        if ent_id is not None and actor_id is not None and ent_id not in creator_by_po:
+            creator_by_po[ent_id] = actor_id
+    return creator_by_po
+
+
 async def get_po_fulfillment_report(
     db: AsyncSession,
     project_id: Optional[int] = None,
@@ -220,29 +259,9 @@ async def get_po_fulfillment_report(
 
     orders = (await db.execute(stmt)).scalars().all()
     po_ids = [po.id for po in orders]
-    creator_by_po: Dict[int, int] = {}
-    if po_ids:
-        act_stmt = (
-            select(ActivityLog.entity_id, ActivityLog.performed_by)
-            .where(
-                and_(
-                    ActivityLog.entity == "PurchaseOrder",
-                    ActivityLog.entity_id.in_(po_ids),
-                    ActivityLog.action.in_(["CREATE_PO", "CREATE"]),
-                )
-            )
-            .order_by(ActivityLog.id.asc())
-        )
-        for ent_id, actor_id in (await db.execute(act_stmt)).all():
-            if ent_id is not None and actor_id is not None and ent_id not in creator_by_po:
-                creator_by_po[ent_id] = actor_id
-
+    creator_by_po = await _fetch_po_creator_map(db, po_ids)
     user_ids = {po.approved_by_id for po in orders if po.approved_by_id} | set(creator_by_po.values())
-    user_names: Dict[int, str] = {}
-    if user_ids:
-        u_stmt = select(User.id, User.full_name, User.email).where(User.id.in_(user_ids))
-        for uid, fname, email in (await db.execute(u_stmt)).all():
-            user_names[uid] = fname or email or f"User {uid}"
+    user_names = await _fetch_user_name_map(db, user_ids)
 
     report = []
     for po in orders:
@@ -493,7 +512,11 @@ async def get_daily_movement_summary(
     # Query GRNs posted on target_date
     stmt_grn = (
         select(GoodsReceiptNote)
-        .options(selectinload(GoodsReceiptNote.items))
+        .options(
+            selectinload(GoodsReceiptNote.items),
+            selectinload(GoodsReceiptNote.created_by),
+            selectinload(GoodsReceiptNote.verified_by),
+        )
         .where(
             and_(
                 GoodsReceiptNote.status == "POSTED",
@@ -519,13 +542,21 @@ async def get_daily_movement_summary(
                 "grn_id": g.id,
                 "grn_number": g.grn_number,
                 "items_count": len(g.items),
+                "created_by_id": g.created_by_id,
+                "created_by_name": _format_user_label(g.created_by, g.created_by_id),
+                "verified_by_id": g.verified_by_id,
+                "verified_by_name": _format_user_label(g.verified_by, g.verified_by_id),
             }
         )
 
     # Query MINs issued on target_date
     stmt_min = (
         select(MaterialIssue)
-        .options(selectinload(MaterialIssue.allocations), selectinload(MaterialIssue.material))
+        .options(
+            selectinload(MaterialIssue.allocations),
+            selectinload(MaterialIssue.material),
+            selectinload(MaterialIssue.created_by),
+        )
         .where(
             and_(
                 MaterialIssue.status == "ISSUED",
@@ -553,6 +584,9 @@ async def get_daily_movement_summary(
                 "material_name": iss.material.material_name if iss.material else "N/A",
                 "quantity": iss.quantity,
                 "total_amount": alloc_val if include_price else None,
+                "issued_to": iss.issued_to,
+                "created_by_id": iss.created_by_id,
+                "created_by_name": _format_user_label(iss.created_by, iss.created_by_id),
             }
         )
 
@@ -604,6 +638,30 @@ async def get_material_movement_register(
     stmt = stmt.order_by(MaterialLedger.created_at.asc(), MaterialLedger.id.asc())
     entries = (await db.execute(stmt)).scalars().all()
 
+    refs = {e.reference_id for e in entries if e.reference_id}
+    actor_id_by_ref: Dict[str, int] = {}
+    if refs:
+        for num, uid in (
+            await db.execute(
+                select(GoodsReceiptNote.grn_number, GoodsReceiptNote.created_by_id).where(
+                    GoodsReceiptNote.grn_number.in_(refs)
+                )
+            )
+        ).all():
+            if num and uid:
+                actor_id_by_ref[num] = uid
+        for num, uid in (
+            await db.execute(
+                select(MaterialIssue.issue_number, MaterialIssue.created_by_id).where(
+                    MaterialIssue.issue_number.in_(refs)
+                )
+            )
+        ).all():
+            if num and uid:
+                actor_id_by_ref[num] = uid
+
+    user_names = await _fetch_user_name_map(db, set(actor_id_by_ref.values()))
+
     running_balance = Decimal("0.000")
     movements = []
     for e in entries:
@@ -615,14 +673,19 @@ async def get_material_movement_register(
         elif e.type == "ADJUSTMENT" or e.type.value == "ADJUSTMENT":
             running_balance += qty  # can be positive or negative
 
+        actor_id = actor_id_by_ref.get(e.reference_id) if e.reference_id else None
         movements.append(
             {
                 "ledger_id": e.id,
+                "reference_id": e.reference_id,
                 "transaction_type": e.type.value if hasattr(e.type, "value") else str(e.type),
                 "quantity": qty,
                 "rate": e.rate if include_price else None,
                 "total_amount": e.total_amount if include_price else None,
                 "running_balance": running_balance,
+                "performed_by_id": actor_id,
+                "performed_by_name": user_names.get(actor_id) if actor_id else None,
+                "remarks": e.remarks,
                 "timestamp": e.created_at.isoformat() if e.created_at else None,
             }
         )
@@ -778,7 +841,8 @@ async def get_inventory_audit_trail_report(
     dsrs = (await db.execute(dsr_stmt)).scalars().all()
     cancs = (await db.execute(canc_stmt)).scalars().all()
 
-    user_ids = set()
+    creator_by_po = await _fetch_po_creator_map(db, [p.id for p in pos])
+    user_ids = set(creator_by_po.values())
     for p in pos:
         if p.approved_by_id:
             user_ids.add(p.approved_by_id)
@@ -797,11 +861,7 @@ async def get_inventory_audit_trail_report(
         if c.verified_by_id:
             user_ids.add(c.verified_by_id)
 
-    user_names: Dict[int, str] = {}
-    if user_ids:
-        u_rows = (await db.execute(select(User.id, User.full_name, User.email).where(User.id.in_(user_ids)))).all()
-        for uid, fname, email in u_rows:
-            user_names[uid] = fname or email or f"User {uid}"
+    user_names = await _fetch_user_name_map(db, user_ids)
 
     def _in_window(ts: Optional[datetime]) -> bool:
         if ts is None:
@@ -814,6 +874,7 @@ async def get_inventory_audit_trail_report(
 
     for p in pos:
         if _in_window(p.created_at):
+            creator_id = creator_by_po.get(p.id)
             events.append({
                 "event_time": p.created_at.isoformat() if p.created_at else None,
                 "module": "PURCHASE_ORDER",
@@ -822,8 +883,8 @@ async def get_inventory_audit_trail_report(
                 "document_id": p.id,
                 "project_id": p.project_id,
                 "status": p.status,
-                "actor_id": None,
-                "actor_name": None,
+                "actor_id": creator_id,
+                "actor_name": user_names.get(creator_id) if creator_id else None,
                 "details": f"PO total quantity={p.quantity}",
             })
         if p.approved_at and _in_window(p.approved_at):
@@ -948,12 +1009,14 @@ async def get_daily_stock_variance_report(
     project_id: Optional[int] = None,
     company_id: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
-    """Returns Daily Stock reconciliations focusing on variances and reviews."""
+    """Returns Daily Stock reconciliations focusing on variances, reviews, and actor names."""
     stmt = (
         select(DailyStockReconciliation)
         .options(
             selectinload(DailyStockReconciliation.material),
             selectinload(DailyStockReconciliation.recounts),
+            selectinload(DailyStockReconciliation.recorded_by),
+            selectinload(DailyStockReconciliation.reviewed_by),
         )
     )
     if project_id:
@@ -975,6 +1038,11 @@ async def get_daily_stock_variance_report(
             "version": r.version,
             "review_outcome": r.review_outcome,
             "recounts_count": len(r.recounts),
+            "recorded_by_id": r.recorded_by_id,
+            "recorded_by_name": _format_user_label(r.recorded_by, r.recorded_by_id),
+            "reviewed_by_id": r.reviewed_by_id,
+            "reviewed_by_name": _format_user_label(r.reviewed_by, r.reviewed_by_id),
+            "reviewed_at": r.reviewed_at.isoformat() if r.reviewed_at else None,
         }
         for r in records
     ]
