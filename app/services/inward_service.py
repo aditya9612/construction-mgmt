@@ -2,7 +2,7 @@ from datetime import datetime, date
 from decimal import Decimal
 from typing import List, Optional, Dict, Any
 
-from sqlalchemy import select, and_
+from sqlalchemy import select, and_, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -106,11 +106,13 @@ async def create_goods_receipt_note(
         challan_number = clean_challan
 
     po_items_by_id: Dict[int, PurchaseOrderItem] = {}
+    draft_qty_by_po_item: Dict[int, Decimal] = {}
     if purchase_order_id is not None:
         po_stmt = (
             select(PurchaseOrder)
             .options(selectinload(PurchaseOrder.items))
             .where(PurchaseOrder.id == purchase_order_id)
+            .with_for_update()
         )
         po = (await db.execute(po_stmt)).scalar_one_or_none()
         if not po or po.is_deleted:
@@ -134,6 +136,24 @@ async def create_goods_receipt_note(
                 ),
             )
         po_items_by_id = {it.id: it for it in (po.items or []) if not it.is_deleted}
+        if po_items_by_id:
+            draft_stmt = (
+                select(
+                    GoodsReceiptNoteItem.po_item_id,
+                    func.coalesce(func.sum(GoodsReceiptNoteItem.received_quantity), Decimal("0.000")),
+                )
+                .join(GoodsReceiptNote, GoodsReceiptNoteItem.grn_id == GoodsReceiptNote.id)
+                .where(
+                    and_(
+                        GoodsReceiptNoteItem.po_item_id.in_(list(po_items_by_id.keys())),
+                        GoodsReceiptNote.status == "DRAFT",
+                    )
+                )
+                .group_by(GoodsReceiptNoteItem.po_item_id)
+            )
+            for pid, d_qty in (await db.execute(draft_stmt)).all():
+                if pid is not None:
+                    draft_qty_by_po_item[pid] = Decimal(str(d_qty or "0.000"))
     elif not remarks or not remarks.strip():
         raise AppError(
             status_code=400,
@@ -225,15 +245,19 @@ async def create_goods_receipt_note(
                         ),
                     )
 
-            # Cumulative over-receipt check
-            remaining_allowed = (po_item.quantity or Decimal("0.000")) - (po_item.received_quantity or Decimal("0.000"))
+            # Cumulative over-receipt check (accounts for already posted receipts + pending DRAFT GRNs)
+            ordered_qty = po_item.quantity or Decimal("0.000")
+            already_received = po_item.received_quantity or Decimal("0.000")
+            draft_reserved = draft_qty_by_po_item.get(po_item_id, Decimal("0.000"))
+            remaining_allowed = max(Decimal("0.000"), ordered_qty - already_received - draft_reserved)
             grn_cumulative_qty[po_item_id] = grn_cumulative_qty.get(po_item_id, Decimal("0.000")) + qty
             if grn_cumulative_qty[po_item_id] > remaining_allowed:
                 raise AppError(
                     status_code=400,
                     message=(
                         f"Over-receipt rejected for '{po_item.material_name}': received {grn_cumulative_qty[po_item_id]} "
-                        f"exceeds remaining pending PO quantity {remaining_allowed}."
+                        f"exceeds remaining pending PO quantity {remaining_allowed} "
+                        f"(ordered: {ordered_qty}, already received: {already_received}, pending in draft GRNs: {draft_reserved})."
                     ),
                 )
         else:
@@ -332,6 +356,8 @@ async def inspect_and_post_grn(
     # Map QC items by ID
     qc_map = {item["item_id"]: item for item in qc_items}
     resolved_alerts: List[tuple] = []
+    locked_po_items: Dict[int, PurchaseOrderItem] = {}
+    qc_accepted_by_po_item: Dict[int, Decimal] = {}
 
     for grn_item in grn.items:
         if grn_item.id not in qc_map:
@@ -362,9 +388,18 @@ async def inspect_and_post_grn(
         if mat_master.company_id is not None and mat_master.company_id != grn.company_id:
             raise AppError(status_code=403, message="Forbidden: Material Master belongs to a different company")
 
-        # Validate linked PO item if present
+        # Validate linked PO item if present (lock row and guard against cumulative over-receipt)
         if grn_item.po_item_id:
-            po_item = await db.get(PurchaseOrderItem, grn_item.po_item_id)
+            po_item = locked_po_items.get(grn_item.po_item_id)
+            if po_item is None:
+                po_item = await db.scalar(
+                    select(PurchaseOrderItem)
+                    .where(PurchaseOrderItem.id == grn_item.po_item_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if po_item:
+                    locked_po_items[grn_item.po_item_id] = po_item
             if not po_item or po_item.is_deleted:
                 raise NotFoundError(f"Linked Purchase Order item {grn_item.po_item_id} not found")
             if po_item.material_master_id is None:
@@ -377,6 +412,21 @@ async def inspect_and_post_grn(
                         f"does not match PO item {po_item.id} material master {po_item.material_master_id}."
                     ),
                 )
+            if accepted_qty > Decimal("0.000"):
+                ordered_qty = po_item.quantity or Decimal("0.000")
+                already_received = po_item.received_quantity or Decimal("0.000")
+                remaining_allowed = max(Decimal("0.000"), ordered_qty - already_received)
+                qc_accepted_by_po_item[po_item.id] = (
+                    qc_accepted_by_po_item.get(po_item.id, Decimal("0.000")) + accepted_qty
+                )
+                if qc_accepted_by_po_item[po_item.id] > remaining_allowed:
+                    raise AppError(
+                        status_code=400,
+                        message=(
+                            f"Over-receipt rejected for '{po_item.material_name}': accepted quantity "
+                            f"{qc_accepted_by_po_item[po_item.id]} exceeds remaining pending PO quantity {remaining_allowed}."
+                        ),
+                    )
 
         grn_item.accepted_quantity = accepted_qty
         grn_item.rejected_quantity = rejected_qty
@@ -478,7 +528,7 @@ async def inspect_and_post_grn(
 
         # 4. Update linked PurchaseOrderItem
         if grn_item.po_item_id:
-            po_item = await db.get(PurchaseOrderItem, grn_item.po_item_id)
+            po_item = locked_po_items.get(grn_item.po_item_id) or await db.get(PurchaseOrderItem, grn_item.po_item_id)
             if po_item:
                 if accepted_qty > Decimal("0.000"):
                     po_item.received_quantity = (po_item.received_quantity or Decimal("0.000")) + accepted_qty
