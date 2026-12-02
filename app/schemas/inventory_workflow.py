@@ -388,3 +388,13 @@ class CancellationRequestOut(BaseModel):
     attempts: int
     verified_by_id: Optional[int]
     verified_at: Optional[datetime]
+
+
+class CancellationRequestListItemOut(CancellationRequestOut):
+    request_id: int
+    requested_by_name: Optional[str] = None
+    verified_by_name: Optional[str] = None
+    max_attempts: int = 3
+    is_expired: bool = False
+    can_approve: bool = False
+    created_at: Optional[datetime] = None

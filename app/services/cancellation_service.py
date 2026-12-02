@@ -3,7 +3,7 @@ import hmac
 import secrets
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any, Tuple, List
 
 from sqlalchemy import select, and_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,6 +27,7 @@ from app.models.inventory import (
 )
 from app.models.daily_stock import DailyStockReconciliation
 from app.models.purchase_order import PurchaseOrderItem
+from app.models.user import User
 from app.core.enums import TransactionType
 from app.services.po_service import recalculate_po_status
 from app.utils.helpers import AppError, NotFoundError
@@ -210,12 +211,21 @@ async def request_cancellation_otp(
     # Area B: Dispatch notification to company stakeholders (strictly excluding maker from receiving OTP)
     try:
         from app.services.notification_service import notify_company_stakeholders, create_notification
-        # 1. Independent checkers receive the authorization OTP
+        requester = await db.get(User, user_id)
+        requester_label = (
+            (requester.full_name or requester.email or f"User #{user_id}")
+            if requester
+            else f"User #{user_id}"
+        )
+        # 1. Independent checkers receive the authorization OTP (OTP & request_id first so truncation never hides them)
         await notify_company_stakeholders(
             db=db,
             company_id=company_id,
             title=f"Cancellation OTP Requested: {document_type} {doc_number}",
-            message=f"Cancellation OTP requested for {document_type} {doc_number} by user {user_id}. Reason: {reason}. Authorization OTP: {raw_otp} (valid for 15 minutes, 3 attempts max).",
+            message=(
+                f"OTP: {raw_otp} | Request ID: {req.id} | {document_type} {doc_number} "
+                f"cancellation requested by {requester_label}. Reason: {reason} (valid 15m, max 3 attempts)."
+            ),
             type="warning",
             link=f"/cancellations/requests/{req.id}",
             actor_id=user_id,
@@ -226,7 +236,7 @@ async def request_cancellation_otp(
             db=db,
             user_id=user_id,
             title=f"Cancellation Requested: {document_type} {doc_number}",
-            message=f"Cancellation request for {document_type} {doc_number} has been submitted for approval. An authorization OTP was sent to independent checkers.",
+            message=f"Request ID: {req.id} | Cancellation request for {document_type} {doc_number} has been submitted for approval. An authorization OTP was sent to independent checkers.",
             type="info",
             link=f"/cancellations/requests/{req.id}",
         )
@@ -605,3 +615,103 @@ async def verify_and_execute_cancellation(
     await db.commit()
     await db.refresh(req)
     return req
+
+
+async def list_cancellation_requests(
+    db: AsyncSession,
+    company_id: int,
+    current_user_id: int,
+    status_filter: Optional[str] = None,
+    document_type: Optional[str] = None,
+    pending_only: bool = False,
+    limit: int = 50,
+    offset: int = 0,
+) -> List[Dict[str, Any]]:
+    """
+    Lists OTP cancellation requests for a tenant company with actor display names.
+    Never exposes OTP hashes or raw OTP values.
+    """
+    now = datetime.utcnow()
+    stmt = select(OTPCancellationRequest).where(
+        OTPCancellationRequest.company_id == company_id
+    )
+
+    if document_type and document_type.strip():
+        stmt = stmt.where(
+            OTPCancellationRequest.document_type == document_type.strip().upper()
+        )
+
+    if pending_only:
+        stmt = stmt.where(
+            and_(
+                OTPCancellationRequest.status == "PENDING",
+                OTPCancellationRequest.expires_at > now,
+            )
+        )
+    elif status_filter and status_filter.strip():
+        stmt = stmt.where(
+            OTPCancellationRequest.status == status_filter.strip().upper()
+        )
+
+    stmt = (
+        stmt.order_by(OTPCancellationRequest.id.desc())
+        .offset(offset)
+        .limit(limit)
+    )
+    rows = (await db.execute(stmt)).scalars().all()
+
+    user_ids = {
+        uid
+        for r in rows
+        for uid in (r.requested_by_id, r.verified_by_id)
+        if uid is not None
+    }
+    user_names: Dict[int, str] = {}
+    if user_ids:
+        u_rows = (
+            await db.execute(
+                select(User.id, User.full_name, User.email).where(User.id.in_(user_ids))
+            )
+        ).all()
+        user_names = {
+            uid: (fname or email or f"User #{uid}") for uid, fname, email in u_rows
+        }
+
+    items: List[Dict[str, Any]] = []
+    for r in rows:
+        is_expired = r.status == "PENDING" and r.expires_at <= now
+        can_approve = (
+            r.status == "PENDING"
+            and not is_expired
+            and r.requested_by_id != current_user_id
+        )
+        items.append(
+            {
+                "id": r.id,
+                "request_id": r.id,
+                "company_id": r.company_id,
+                "document_type": r.document_type,
+                "document_id": r.document_id,
+                "document_number": r.document_number,
+                "requested_by_id": r.requested_by_id,
+                "requested_by_name": user_names.get(
+                    r.requested_by_id, f"User #{r.requested_by_id}"
+                ),
+                "reason": r.reason,
+                "status": r.status,
+                "expires_at": r.expires_at,
+                "attempts": r.attempts,
+                "max_attempts": r.max_attempts,
+                "verified_by_id": r.verified_by_id,
+                "verified_by_name": (
+                    user_names.get(r.verified_by_id, f"User #{r.verified_by_id}")
+                    if r.verified_by_id
+                    else None
+                ),
+                "verified_at": r.verified_at,
+                "created_at": r.created_at,
+                "is_expired": is_expired,
+                "can_approve": can_approve,
+            }
+        )
+    return items
