@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing import Optional
 from decimal import Decimal
 from datetime import date, datetime
@@ -71,6 +71,21 @@ class InvoiceOut(BaseModel):
     invoice_copy_url: Optional[str] = None
     gst_document_url: Optional[str] = None
     created_at: datetime
+
+    @field_validator(
+        "amount",
+        "gst_percent",
+        "gst_amount",
+        "tax_percent",
+        "tax_amount",
+        "total_amount",
+        "paid_amount",
+        "pending_amount",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_null_money_to_zero(cls, v):
+        return 0.0 if v is None else v
 
     model_config = ConfigDict(from_attributes=True)
 

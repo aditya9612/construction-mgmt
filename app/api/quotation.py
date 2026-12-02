@@ -628,10 +628,12 @@ def calculate_labour_amount(labour_count, daily_wage, labour_days, overtime_hour
 
 
 def amount_to_words(amount):
-
-    words = num2words(amount, lang="en_IN")
-
-    return words.title()
+    try:
+        numeric_val = int(Decimal(str(amount if amount is not None else 0)))
+        words = num2words(numeric_val, lang="en_IN")
+        return words.title()
+    except Exception:
+        return str(amount if amount is not None else 0)
 
 
 from io import BytesIO
@@ -666,32 +668,32 @@ from app.models.quotation import QuotationMaster
 
 
 def generate_upi_qr(quotation: QuotationMaster):
-
     if not quotation.upi_id:
         return None
 
-    amount = quotation.grand_total
+    try:
+        amount = quotation.grand_total if quotation.grand_total is not None else Decimal("0.00")
 
-    upi_url = (
-        f"upi://pay?"
-        f"pa={quotation.upi_id}"
-        f"&pn={quotation.company_name or 'Company'}"
-        f"&am={amount}"
-    )
+        upi_url = (
+            f"upi://pay?"
+            f"pa={quotation.upi_id}"
+            f"&pn={quotation.company_name or 'Company'}"
+            f"&am={amount}"
+        )
 
-    qr_code = qr.QrCodeWidget(upi_url)
+        qr_code = qr.QrCodeWidget(upi_url)
+        bounds = qr_code.getBounds()
+        width = bounds[2] - bounds[0]
+        height = bounds[3] - bounds[1]
+        if width <= 0 or height <= 0:
+            return None
 
-    bounds = qr_code.getBounds()
-
-    width = bounds[2] - bounds[0]
-
-    height = bounds[3] - bounds[1]
-
-    drawing = Drawing(80, 80, transform=[80 / width, 0, 0, 80 / height, 0, 0])
-
-    drawing.add(qr_code)
-
-    return drawing
+        drawing = Drawing(80, 80, transform=[80 / width, 0, 0, 80 / height, 0, 0])
+        drawing.add(qr_code)
+        return drawing
+    except Exception as exc:
+        logger.warning(f"Skipping UPI QR generation for quotation {getattr(quotation, 'id', None)}: {exc}")
+        return None
 
 
 def generate_quotation_pdf(
@@ -699,6 +701,7 @@ def generate_quotation_pdf(
 ):
     from io import BytesIO
     import os
+    from xml.sax.saxutils import escape as xml_escape
 
     from reportlab.platypus import (
         SimpleDocTemplate,
@@ -714,6 +717,33 @@ def generate_quotation_pdf(
     )
     from reportlab.lib.enums import TA_CENTER
     from reportlab.lib import colors
+    from reportlab.lib.utils import ImageReader
+
+    def _esc(val: object, default: str = "-") -> str:
+        if val is None:
+            return default
+        text = str(val)
+        return xml_escape(text) if text != "" else default
+
+    def _fmt_num(val: object) -> str:
+        if val is None:
+            return "0.00"
+        try:
+            return f"{Decimal(str(val)):.2f}"
+        except Exception:
+            return "0.00"
+
+    def _load_safe_image(path: str, width: float, height: float, h_align: str | None = None):
+        """Eagerly validates image readability before constructing a ReportLab Image flowable."""
+        try:
+            ImageReader(path)
+            img = Image(path, width=width, height=height)
+            if h_align:
+                img.hAlign = h_align
+            return img
+        except Exception as exc:
+            logger.warning(f"Skipping unreadable PDF image '{path}': {exc}")
+            return None
 
     buffer = BytesIO()
 
@@ -731,6 +761,11 @@ def generate_quotation_pdf(
     )
 
     styles = getSampleStyleSheet()
+    section_heading_style = ParagraphStyle(
+        "SectionHeadingKeep",
+        parent=styles["Heading2"],
+        keepWithNext=True,
+    )
     elements = []
 
     # =====================================================
@@ -748,15 +783,8 @@ def generate_quotation_pdf(
         spaceAfter=10,
     )
 
-    # Replace your current logo_path code with this exact code
-
     # =====================================================
     # LOGO + TITLE
-    # =====================================================
-
-    # =====================================================
-    # DYNAMIC LOGO FROM COMPANY SETTINGS
-    # Uses logo uploaded from /settings/upload-logo
     # =====================================================
 
     logo_path = None
@@ -769,16 +797,8 @@ def generate_quotation_pdf(
     title_para = Paragraph("<b>PROJECT QUOTATION</b>", title_style)
 
     # Create header table
-    if logo_path:
-
-        logo = Image(logo_path, width=80, height=80)
-
-        header_table = Table([[logo, title_para, ""]], colWidths=[100, 350, 100])
-
-    else:
-
-        # If no uploaded logo exists, show title only
-        header_table = Table([["", title_para, ""]], colWidths=[100, 350, 100])
+    header_logo = _load_safe_image(logo_path, width=80, height=80) if logo_path else None
+    header_table = Table([[header_logo or "", title_para, ""]], colWidths=[100, 350, 100])
 
     # Style header table
     header_table.setStyle(
@@ -801,10 +821,10 @@ def generate_quotation_pdf(
     # =====================================================
 
     company_details = f"""
-    <b>{quotation.company_name or ''}</b><br/>
-    GST: {quotation.gst_number or '-'}<br/>
-    Mobile: {quotation.mobile_number or '-'}<br/>
-    Email: {quotation.email or '-'}
+    <b>{_esc(quotation.company_name, '')}</b><br/>
+    GST: {_esc(quotation.gst_number)}<br/>
+    Mobile: {_esc(quotation.mobile_number)}<br/>
+    Email: {_esc(quotation.email)}
     """
 
     elements.append(Paragraph(company_details, styles["BodyText"]))
@@ -817,10 +837,10 @@ def generate_quotation_pdf(
 
     quotation_info = [
         ["Field", "Value"],
-        ["Quotation No", quotation.quotation_no],
-        ["Date", quotation.created_at.strftime("%d-%m-%Y")],
-        ["Project", quotation.project_name],
-        ["Project Type", quotation.project_type],
+        ["Quotation No", quotation.quotation_no or "-"],
+        ["Date", quotation.created_at.strftime("%d-%m-%Y") if quotation.created_at else "-"],
+        ["Project", quotation.project_name or "-"],
+        ["Project Type", quotation.project_type or "-"],
         ["Engineer", quotation.engineer_name or "-"],
         ["Work Order", quotation.work_order_no or "-"],
     ]
@@ -835,7 +855,7 @@ def generate_quotation_pdf(
 
     client_info = [
         ["Field", "Value"],
-        ["Client Name", quotation.client_name],
+        ["Client Name", quotation.client_name or "-"],
         ["Billing Address", quotation.billing_address or "-"],
         ["Site Address", quotation.site_address or "-"],
         ["Mobile", quotation.mobile_number or "-"],
@@ -857,29 +877,28 @@ def generate_quotation_pdf(
     # ITEM DETAILS
     # =====================================================
 
-    item_data = [["Item", "Qty", "Unit", "Rate", "Amount"]]
+    if quotation.items:
+        item_data = [["Item", "Qty", "Unit", "Rate", "Amount"]]
 
-    for item in quotation.items:
-        item_data.append(
-            [
-                item.title,
-                f"{item.quantity:.2f}",
-                item.unit or "-",
-                f"{item.rate:.2f}",
-                f"{item.amount:.2f}",
-            ]
-        )
+        for item in quotation.items:
+            item_data.append(
+                [
+                    item.title or "-",
+                    _fmt_num(item.quantity),
+                    item.unit or "-",
+                    _fmt_num(item.rate),
+                    _fmt_num(item.amount),
+                ]
+            )
 
-    elements.append(
-        KeepTogether(
+        elements.extend(
             [
-                Paragraph("<b>Item Details</b>", styles["Heading2"]),
+                Paragraph("<b>Item Details</b>", section_heading_style),
                 Spacer(1, 6),
                 create_styled_table(item_data, [180, 70, 70, 80, 90]),
                 Spacer(1, 15),
             ]
         )
-    )
 
     # =====================================================
     # LABOUR DETAILS
@@ -891,24 +910,22 @@ def generate_quotation_pdf(
         for labour in quotation.labour_items:
             labour_data.append(
                 [
-                    labour.skill_type,
-                    str(labour.labour_count),
-                    f"{labour.labour_days:.2f}",
-                    f"{labour.daily_wage:.2f}",
-                    f"{labour.amount:.2f}",
+                    labour.skill_type or "-",
+                    str(labour.labour_count if labour.labour_count is not None else 0),
+                    _fmt_num(labour.labour_days),
+                    _fmt_num(labour.daily_wage),
+                    _fmt_num(labour.amount),
                 ]
             )
 
-    elements.append(
-        KeepTogether(
+        elements.extend(
             [
-                Paragraph("<b>Labour Details</b>", styles["Heading2"]),
+                Paragraph("<b>Labour Details</b>", section_heading_style),
                 Spacer(1, 6),
                 create_styled_table(labour_data, [150, 80, 80, 100, 100]),
                 Spacer(1, 15),
             ]
         )
-    )
 
     # =====================================================
     # MATERIAL DETAILS
@@ -920,23 +937,21 @@ def generate_quotation_pdf(
         for material in quotation.material_items:
             material_data.append(
                 [
-                    material.material_name,
-                    f"{material.estimated_quantity:.2f}",
-                    material.unit,
-                    f"{material.estimated_rate:.2f}",
-                    f"{material.estimated_amount:.2f}",
+                    material.material_name or "-",
+                    _fmt_num(material.estimated_quantity),
+                    material.unit or "-",
+                    _fmt_num(material.estimated_rate),
+                    _fmt_num(material.estimated_amount),
                 ]
             )
 
-        elements.append(
-            KeepTogether(
-                [
-                    Paragraph("<b>Material Details</b>", styles["Heading2"]),
-                    Spacer(1, 6),
-                    create_styled_table(material_data, [180, 70, 70, 80, 90]),
-                    Spacer(1, 15),
-                ]
-            )
+        elements.extend(
+            [
+                Paragraph("<b>Material Details</b>", section_heading_style),
+                Spacer(1, 6),
+                create_styled_table(material_data, [180, 70, 70, 80, 90]),
+                Spacer(1, 15),
+            ]
         )
 
     # =====================================================
@@ -949,22 +964,20 @@ def generate_quotation_pdf(
         for extra in quotation.extra_charge_items:
             extra_data.append(
                 [
-                    extra.expense_type,
-                    f"{extra.quantity:.2f}",
-                    f"{extra.rate:.2f}",
-                    f"{extra.amount:.2f}",
+                    extra.expense_type or "-",
+                    _fmt_num(extra.quantity),
+                    _fmt_num(extra.rate),
+                    _fmt_num(extra.amount),
                 ]
             )
 
-        elements.append(
-            KeepTogether(
-                [
-                    Paragraph("<b>Extra Charges</b>", styles["Heading2"]),
-                    Spacer(1, 6),
-                    create_styled_table(extra_data, [220, 90, 90, 90]),
-                    Spacer(1, 15),
-                ]
-            )
+        elements.extend(
+            [
+                Paragraph("<b>Extra Charges</b>", section_heading_style),
+                Spacer(1, 6),
+                create_styled_table(extra_data, [220, 90, 90, 90]),
+                Spacer(1, 15),
+            ]
         )
 
     # =====================================================
@@ -973,14 +986,14 @@ def generate_quotation_pdf(
 
     summary_data = [
         ["Description", "Amount"],
-        ["Subtotal", f"{quotation.subtotal:.2f}"],
-        ["CGST", f"{quotation.cgst_amount:.2f}"],
-        ["SGST", f"{quotation.sgst_amount:.2f}"],
-        ["TDS", f"{quotation.tds_amount:.2f}"],
-        ["Discount", f"{quotation.discount_amount:.2f}"],
-        ["Advance Paid", f"{quotation.advance_paid:.2f}"],
-        ["Grand Total", f"{quotation.grand_total:.2f}"],
-        ["Balance Due", f"{quotation.balance_due:.2f}"],
+        ["Subtotal", _fmt_num(quotation.subtotal)],
+        ["CGST", _fmt_num(quotation.cgst_amount)],
+        ["SGST", _fmt_num(quotation.sgst_amount)],
+        ["TDS", _fmt_num(quotation.tds_amount)],
+        ["Discount", _fmt_num(quotation.discount_amount)],
+        ["Advance Paid", _fmt_num(quotation.advance_paid)],
+        ["Grand Total", _fmt_num(quotation.grand_total)],
+        ["Balance Due", _fmt_num(quotation.balance_due)],
     ]
 
     elements.append(
@@ -1001,7 +1014,7 @@ def generate_quotation_pdf(
     elements.append(
         Paragraph(
             f"<b>Amount in Words:</b> "
-            f"{amount_to_words(int(quotation.grand_total))} Only",
+            f"{_esc(amount_to_words(quotation.grand_total), 'Zero')} Only",
             styles["BodyText"],
         )
     )
@@ -1013,54 +1026,23 @@ def generate_quotation_pdf(
     # =====================================================
 
     if quotation.terms_conditions:
+        safe_terms = xml_escape(str(quotation.terms_conditions)).replace("\n", "<br/>")
         elements.append(
             Paragraph(
-                f"<b>Terms & Conditions</b><br/>" f"{quotation.terms_conditions}",
+                f"<b>Terms &amp; Conditions</b><br/>{safe_terms}",
                 styles["BodyText"],
             )
         )
         elements.append(Spacer(1, 20))
 
     # =====================================================
-    # QR CODE + SIGNATURE (TOGETHER)
+    # QR CODE + SIGNATURE
     # =====================================================
 
-    # Create a single block so QR code and signature stay together
-    payment_elements = []
-
-    # -----------------------------
-    # QR CODE
-    # -----------------------------
-    qr_drawing = generate_upi_qr(quotation)
-
-    if qr_drawing:
-        payment_elements.append(Paragraph("<b>Scan To Pay</b>", styles["Heading3"]))
-        payment_elements.append(Spacer(1, 5))
-        payment_elements.append(qr_drawing)
-        payment_elements.append(Spacer(1, 15))
-
-    # -----------------------------
-    # SIGNATURE
-    # -----------------------------
     company_name = (
         company_settings.company_name
         if company_settings and company_settings.company_name
         else quotation.company_name or ""
-    )
-    # =====================================================
-    # QR CODE + SIGNATURE (SIDE BY SIDE)
-    # =====================================================
-    # Replace your existing QR CODE + SIGNATURE section with this code.
-    # IMPORTANT: This version removes KeepTogether inside table cells,
-    # which fixes the LayoutError shown in your log :contentReference[oaicite:0]{index=0}
-
-    # Project root
-    project_root = os.path.abspath(
-        os.path.join(
-            os.path.dirname(__file__),  # app/api or app/routers
-            "..",  # app
-            "..",  # project root
-        )
     )
 
     signature_path = None
@@ -1088,14 +1070,14 @@ def generate_quotation_pdf(
         and os.path.exists(signature_path)
         and signature_path.lower().endswith((".png", ".jpg", ".jpeg"))
     ):
-        signature_img = Image(signature_path, width=140, height=50)
-        signature_img.hAlign = "LEFT"
-        elements.append(signature_img)
-        elements.append(Spacer(1, 5))
+        signature_img = _load_safe_image(signature_path, width=140, height=50, h_align="LEFT")
+        if signature_img is not None:
+            elements.append(signature_img)
+            elements.append(Spacer(1, 5))
 
     elements.append(
         Paragraph(
-            f"<b>Authorized Signature</b><br/>{company_name}",
+            f"<b>Authorized Signature</b><br/>{_esc(company_name, '')}",
             styles["BodyText"],
         )
     )
@@ -1181,8 +1163,6 @@ def generate_quotation_pdf(
         )
     )
 
-    from reportlab.lib.utils import ImageReader
-
     def get_icon(filename):
         """
         Load icon from static/icons and return a fixed-size
@@ -1191,21 +1171,9 @@ def generate_quotation_pdf(
         path = os.path.join(icon_dir, filename)
 
         if not os.path.exists(path):
-            print(f"Icon not found: {path}")
             return Spacer(1, 18)  # preserve alignment if icon is missing
 
-        try:
-            # Create image with explicit dimensions
-            img = Image(path, width=18, height=18)
-
-            # Ensure proper alignment inside table cells
-            img.hAlign = "CENTER"
-
-            return img
-
-        except Exception as e:
-            print(f"Error loading icon {filename}: {e}")
-            return Spacer(1, 18)
+        return _load_safe_image(path, width=18, height=18, h_align="CENTER") or Spacer(1, 18)
 
     def create_icon_text_table(icon_filename, text, col_width=150):
         """
@@ -1216,7 +1184,7 @@ def generate_quotation_pdf(
             [
                 [
                     get_icon(icon_filename),
-                    Paragraph(text, footer_style),
+                    Paragraph(_esc(text), footer_style),
                 ]
             ],
             colWidths=[24, col_width],
@@ -3663,7 +3631,12 @@ async def generate_pdf(
 
     pdf_buffer = generate_quotation_pdf(quotation, company_settings)
 
-    safe_filename = quotation.quotation_no.replace("/", "-").replace("\\", "-")
+    safe_filename = (
+        (quotation.quotation_no or f"quotation-{quotation.id}")
+        .replace("/", "-")
+        .replace("\\", "-")
+        .replace('"', "")
+    )
 
     return StreamingResponse(
         pdf_buffer,

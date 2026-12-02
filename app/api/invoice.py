@@ -389,19 +389,21 @@ async def create_invoice_from_quotation(
 
 @router.get("", response_model=list[InvoiceOut])
 async def list_invoices(
+    status_filter: Optional[InvoiceStatus] = Query(None, alias="status"),
+    pending_only: bool = Query(False),
     limit: Optional[int] = Query(None, ge=1, le=500),
     offset: Optional[int] = Query(None, ge=0),
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("invoices.view")),
 ):
     is_super = _is_super_admin(current_user)
-    if is_super:
-        stmt = select(Invoice).where(Invoice.pending_amount > 0)
-    else:
-        stmt = select(Invoice).where(
-            Invoice.pending_amount > 0,
-            Invoice.company_id == current_user.company_id,
-        )
+    stmt = select(Invoice)
+    if not is_super:
+        stmt = stmt.where(Invoice.company_id == current_user.company_id)
+    if pending_only:
+        stmt = stmt.where(Invoice.pending_amount > 0)
+    if status_filter is not None:
+        stmt = stmt.where(Invoice.status == status_filter)
     stmt = stmt.order_by(Invoice.id.desc())
     if limit is not None:
         stmt = stmt.limit(limit)
