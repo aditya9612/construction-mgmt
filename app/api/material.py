@@ -2909,7 +2909,13 @@ async def _build_material_out_from_id(db, material_id: int):
     )
 
 
-@router.post("/{material_id}/usage", response_model=MaterialOut)
+@router.post(
+    "/{material_id}/usage",
+    response_model=MaterialOut,
+    deprecated=True,
+    summary="[DEPRECATED] Record Direct Material Usage",
+    description="Deprecated legacy route. Use POST /api/v1/outward/issue/create instead.",
+)
 async def usage(
     material_id: int,
     data: UsageMaterial,
@@ -3257,7 +3263,13 @@ async def usage(
 
 # ================= USAGE REVERSAL =================
 
-@router.post("/usage/{transaction_id}/reverse", response_model=MessageResponse)
+@router.post(
+    "/usage/{transaction_id}/reverse",
+    response_model=MessageResponse,
+    deprecated=True,
+    summary="[DEPRECATED] Reverse Material Usage",
+    description="Deprecated legacy route. Use POST /api/v1/outward/return or POST /api/v1/cancellation/request-otp instead.",
+)
 async def reverse_usage(
     transaction_id: int,
     data: MaterialUsageReverse,
@@ -3448,7 +3460,13 @@ async def reverse_usage(
 # ================= PURCHASE =================
 
 
-@router.post("/{material_id}/purchase", response_model=MaterialOut)
+@router.post(
+    "/{material_id}/purchase",
+    response_model=MaterialOut,
+    deprecated=True,
+    summary="[DEPRECATED] Direct Material Purchase",
+    description="Deprecated legacy route. Use POST /api/v1/inward/grn/create and POST /api/v1/inward/grn/{grn_id}/qc-post instead.",
+)
 async def purchase(
     material_id: int,
     data: PurchaseMaterial,
@@ -3802,6 +3820,9 @@ async def purchase(
 @router.post(
     "/inventory",
     response_model=InventoryAdjustResponse,
+    deprecated=True,
+    summary="[DEPRECATED] Adjust Inventory Directly",
+    description="Deprecated legacy route. Use Daily Stock Reconciliation (/api/v1/daily-stock/...) instead.",
 )
 async def adjust_inventory(
     payload: InventoryAdjustRequest,
@@ -5623,7 +5644,14 @@ async def direct_bulk_material_upload(
 # ================= MATERIALS - DYNAMIC ROUTES =================
 
 
-@router.post("", response_model=MaterialOut, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=MaterialOut,
+    status_code=status.HTTP_201_CREATED,
+    deprecated=True,
+    summary="[DEPRECATED] Create Project Material Directly",
+    description="Deprecated legacy route. Use POST /api/v1/master-data/materials with PO / Inward (POST /api/v1/inward/grn/create + qc-post) instead.",
+)
 async def create_material(
     payload: MaterialCreate,
     db: AsyncSession = Depends(get_db_session),

@@ -48,6 +48,8 @@ from app.schemas.boq import (
     CompositeBOQCreate,
     CompositeBOQResponse,
     CompositeBOQItemOut,
+    CompositeBOQUpdate,
+    CompositeBOQUpdateResponse,
     BOQMaterialEstimateUpsert,
     BOQMaterialEstimateOut,
     BOQYieldMaterialRow,
@@ -974,6 +976,193 @@ async def update_boq(
 
     logger.info(f"BOQ updated id={boq_id}")
     return res
+
+
+@router.put("/{boq_id}/composite", response_model=CompositeBOQUpdateResponse)
+async def update_composite_boq(
+    boq_id: int,
+    payload: CompositeBOQUpdate,
+    current_user: User = Depends(require_permission("boq.edit")),
+    db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
+):
+    """
+    Atomically updates a Draft BOQ item along with its per-material BOM estimates.
+    When `replace_bom=True` and `materials` is supplied, removes omitted BOM rows
+    unless already referenced by active Purchase Orders or Material Issues.
+    """
+    obj, project = await _get_boq_or_404(db, boq_id=boq_id, current_user=current_user)
+
+    if not obj.is_latest:
+        raise InvalidStateError(
+            "Cannot modify old BOQ version. Create a new version first."
+        )
+    if obj.approval_status == "Approved":
+        raise InvalidStateError(
+            "Approved BOQ cannot be modified. Create a new version first."
+        )
+
+    removed_mm_ids: list[int] = []
+    try:
+        if payload.activity_type_id is not None:
+            activity = await db.get(ActivityType, payload.activity_type_id)
+            if not activity:
+                raise NotFoundError("Invalid activity type")
+            obj.activity_type_id = activity.id
+            if activity.category and payload.category is None:
+                obj.category = activity.category
+            if activity.default_unit_id and payload.unit is None:
+                unit_obj = await db.get(Unit, activity.default_unit_id)
+                if unit_obj:
+                    obj.unit = unit_obj.name
+
+        if payload.item_name is not None and payload.item_name.strip():
+            obj.item_name = payload.item_name.strip()
+        if payload.description is not None:
+            obj.description = payload.description
+        if payload.category is not None and payload.category.strip():
+            obj.category = payload.category.strip()
+        if payload.unit is not None and payload.unit.strip():
+            obj.unit = payload.unit.strip()
+        if payload.quantity is not None:
+            obj.quantity = Decimal(str(payload.quantity))
+
+        effective_rate = payload.rate_per_unit if payload.rate_per_unit is not None else payload.unit_cost
+        if effective_rate is not None:
+            obj.unit_cost = Decimal(str(effective_rate))
+
+        quantity = Decimal(str(obj.quantity or 0))
+        unit_cost = Decimal(str(obj.unit_cost or 0))
+        total_cost, variance = calculate_cost(quantity, unit_cost, obj.actual_cost or Decimal(0))
+        obj.total_cost = total_cost
+        obj.variance_cost = variance
+
+        if payload.materials is not None:
+            target_mm_ids: set[int] = set()
+            for mat in payload.materials:
+                resolved_mm_id = mat.material_master_id
+                if resolved_mm_id is None and mat.material_name and mat.material_name.strip():
+                    mm_match = await db.scalar(
+                        select(MaterialMaster).where(
+                            func.lower(MaterialMaster.name) == mat.material_name.strip().lower(),
+                            (MaterialMaster.company_id == project.company_id) | (MaterialMaster.company_id == None),
+                            MaterialMaster.is_active == True,
+                        )
+                    )
+                    if mm_match:
+                        resolved_mm_id = mm_match.id
+
+                if resolved_mm_id is None:
+                    raise AppError(
+                        status_code=400,
+                        message=(
+                            f"Active Material Master not found for BOM item '{mat.material_name}'. "
+                            f"Please provide a valid 'material_master_id'."
+                        ),
+                    )
+
+                target_mm_ids.add(resolved_mm_id)
+                explicit_est_qty = (
+                    Decimal(str(mat.estimated_qty))
+                    if "estimated_qty" in mat.model_fields_set and mat.estimated_qty is not None
+                    else (
+                        None
+                        if mat.quantity_per_unit is not None and mat.quantity_per_unit > Decimal("0")
+                        else Decimal(str(mat.estimated_qty or 1))
+                    )
+                )
+                await _upsert_boq_material_estimate(
+                    db=db,
+                    boq_item=obj,
+                    company_id=project.company_id,
+                    material_master_id=resolved_mm_id,
+                    quantity_per_unit=mat.quantity_per_unit,
+                    total_estimated_quantity=explicit_est_qty,
+                    unit_name=mat.unit,
+                    estimated_rate=mat.estimated_rate or Decimal("0.00"),
+                    notes=mat.notes or f"Required for {obj.item_name}",
+                )
+
+            if payload.replace_bom:
+                existing_boms = (
+                    await db.execute(
+                        select(BOQMaterialEstimate).where(BOQMaterialEstimate.boq_item_id == obj.id)
+                    )
+                ).scalars().all()
+                to_remove = [b for b in existing_boms if b.material_master_id not in target_mm_ids]
+                if to_remove:
+                    from app.models.material import PurchaseOrder
+                    from app.models.purchase_order import PurchaseOrderItem
+                    from app.models.inventory import MaterialIssue
+
+                    for bom_row in to_remove:
+                        mm_id = bom_row.material_master_id
+                        in_po = await db.scalar(
+                            select(PurchaseOrderItem.id)
+                            .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderItem.purchase_order_id)
+                            .where(
+                                PurchaseOrder.boq_item_id == obj.id,
+                                PurchaseOrder.is_deleted == False,
+                                PurchaseOrder.status.notin_(["CANCELLED", "REJECTED"]),
+                                PurchaseOrderItem.is_deleted == False,
+                                PurchaseOrderItem.material_master_id == mm_id,
+                            )
+                            .limit(1)
+                        )
+                        if in_po is not None:
+                            raise AppError(
+                                status_code=400,
+                                message=f"Cannot remove BOM material #{mm_id}: already referenced by an active Purchase Order.",
+                            )
+                        in_issue = await db.scalar(
+                            select(MaterialIssue.id)
+                            .where(
+                                MaterialIssue.boq_item_id == obj.id,
+                                MaterialIssue.material_master_id == mm_id,
+                                MaterialIssue.status == "ISSUED",
+                            )
+                            .limit(1)
+                        )
+                        if in_issue is not None:
+                            raise AppError(
+                                status_code=400,
+                                message=f"Cannot remove BOM material #{mm_id}: already referenced by an issued Material Issue.",
+                            )
+                        await db.delete(bom_row)
+                        removed_mm_ids.append(mm_id)
+
+        await db.flush()
+        bom_rows = (
+            await db.execute(
+                select(BOQMaterialEstimate)
+                .options(selectinload(BOQMaterialEstimate.material_master))
+                .where(BOQMaterialEstimate.boq_item_id == obj.id)
+                .order_by(BOQMaterialEstimate.id.asc())
+            )
+        ).scalars().all()
+        res_boq = BOQOut.model_validate(obj)
+        res_boms = [_to_bom_out(r) for r in bom_rows]
+        await db.commit()
+
+    except Exception:
+        await db.rollback()
+        logger.exception(f"Composite BOQ update failed id={boq_id}")
+        raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, VERSION_KEY)
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump BOQ cache version on composite update: {exc}")
+
+    return CompositeBOQUpdateResponse(
+        status="success",
+        message="BOQ item and BOM estimates updated successfully",
+        boq=res_boq,
+        bom_items=res_boms,
+        removed_material_master_ids=removed_mm_ids,
+    )
 
 
 # ------------------ 7. DELETE ------------------

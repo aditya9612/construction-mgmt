@@ -260,3 +260,26 @@ class CompositeBOQResponse(BaseSchema):
     boq_items_count: int
     materials_count: int
     items: list[CompositeBOQItemOut]
+
+
+class CompositeBOQUpdate(BaseSchema):
+    item_name: Optional[str] = None
+    description: Optional[str] = None
+    category: Optional[str] = None
+    quantity: Optional[Decimal] = Field(default=None, gt=Decimal("0"))
+    unit: Optional[str] = None
+    unit_cost: Optional[Decimal] = Field(default=None, gt=Decimal("0"))
+    rate_per_unit: Optional[Decimal] = Field(default=None, gt=Decimal("0"))
+    activity_type_id: Optional[int] = None
+    materials: Optional[list[CompositeMaterialItem]] = None
+    replace_bom: bool = False
+
+    model_config = ConfigDict(extra="ignore")
+
+
+class CompositeBOQUpdateResponse(BaseSchema):
+    status: str = "success"
+    message: str
+    boq: BOQOut
+    bom_items: list[BOQMaterialEstimateOut] = []
+    removed_material_master_ids: list[int] = []
