@@ -496,7 +496,24 @@ async def approve(
 
     entity_type_lower = obj.entity_type.lower()
     if entity_type_lower == "bill":
+        from app.api.billing import post_ra_bill_approval_journal
+        from app.models.project import Project
+
         entity.status = "Approved"
+        await db.flush()
+
+        project = await db.get(Project, entity.project_id)
+        bill_company_id = (
+            getattr(project, "company_id", None)
+            or getattr(current_user, "company_id", None)
+        )
+        if bill_company_id is not None:
+            await post_ra_bill_approval_journal(
+                db,
+                bill=entity,
+                company_id=bill_company_id,
+                created_by=current_user.id,
+            )
 
     elif entity_type_lower == "journal_entry":
         entity.status = "Posted"
@@ -613,7 +630,12 @@ async def reject(
 
     entity_type_lower = obj.entity_type.lower()
     if entity_type_lower == "bill":
+        from app.api.billing import release_measurement_if_unbilled
+
         entity.status = "Rejected"
+        await release_measurement_if_unbilled(
+            db, getattr(entity, "measurement_id", None), exclude_bill_id=entity.id
+        )
 
     elif entity_type_lower == "journal_entry":
         entity.status = "Rejected"

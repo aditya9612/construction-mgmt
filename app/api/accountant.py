@@ -34,6 +34,7 @@ from app.schemas.accountant import (
 from app.db.session import get_db_session
 from app.models.billing import RABill
 from app.models.invoice import Invoice, Transaction
+from app.models.project import Project
 from app.models.user import User
 from app.core.dependencies import require_roles, get_request_redis
 from app.schemas.payment_voucher import PaymentVoucherOut
@@ -66,6 +67,19 @@ ACCOUNTANT_WRITE_ROLES = [
         UserRole.ACCOUNTANT,
     ]
 ]
+
+
+def _resolve_tenant_company_id(current_user: User) -> Optional[int]:
+    """Return owning company_id for tenant users, None for Super Admin; 403 if tenantless."""
+    if getattr(current_user, "is_super_admin", False) is True:
+        return None
+    company_id = getattr(current_user, "company_id", None)
+    if company_id is None:
+        raise HTTPException(
+            status_code=403,
+            detail="User does not belong to any company.",
+        )
+    return company_id
 
 
 def generate_offer_pdf(offer):
@@ -976,18 +990,24 @@ async def outstanding_payables(
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session),
 ):
-    rows = (await db.execute(select(RABill).order_by(RABill.created_at.desc()))).scalars().all()
+    company_id = _resolve_tenant_company_id(current_user)
 
-    # fetch all payments in one go
-    paid_map = dict(
-        (
-            await db.execute(
-                select(Transaction.linked_to, func.sum(Transaction.amount))
-                .where(Transaction.linked_to.like("ra:%"))
-                .group_by(Transaction.linked_to)
-            )
-        ).all()
+    ra_stmt = select(RABill).order_by(RABill.created_at.desc())
+    paid_stmt = (
+        select(Transaction.linked_to, func.sum(Transaction.amount))
+        .where(Transaction.linked_to.like("ra:%"))
+        .group_by(Transaction.linked_to)
     )
+    if company_id is not None:
+        ra_stmt = ra_stmt.join(Project, RABill.project_id == Project.id).where(
+            Project.company_id == company_id
+        )
+        paid_stmt = paid_stmt.join(Project, Transaction.project_id == Project.id).where(
+            Project.company_id == company_id
+        )
+
+    rows = (await db.execute(ra_stmt)).scalars().all()
+    paid_map = dict((await db.execute(paid_stmt)).all())
 
     result = []
 
@@ -1029,6 +1049,8 @@ async def list_payment_requests(
     from sqlalchemy.orm import aliased
     from sqlalchemy import case
     
+    company_id = _resolve_tenant_company_id(current_user)
+
     query = (
         select(
             PaymentVoucher,
@@ -1045,7 +1067,12 @@ async def list_payment_requests(
         .outerjoin(Contractor, (PaymentVoucher.party_type == "Contractor") & (PaymentVoucher.contractor_id == Contractor.id))
         .order_by(PaymentVoucher.created_at.desc())
     )
-    
+
+    if company_id is not None:
+        query = query.where(
+            (VendorBill.company_id == company_id) | (Project.company_id == company_id)
+        )
+
     if status:
         query = query.where(PaymentVoucher.status == status)
         
@@ -1066,18 +1093,24 @@ async def list_payables(
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session),
 ):
-    rows = (await db.execute(select(RABill).order_by(RABill.created_at.desc()))).scalars().all()
+    company_id = _resolve_tenant_company_id(current_user)
 
-    #  fetch all payments in one go
-    paid_map = dict(
-        (
-            await db.execute(
-                select(Transaction.linked_to, func.sum(Transaction.amount))
-                .where(Transaction.linked_to.like("ra:%"))
-                .group_by(Transaction.linked_to)
-            )
-        ).all()
+    ra_stmt = select(RABill).order_by(RABill.created_at.desc())
+    paid_stmt = (
+        select(Transaction.linked_to, func.sum(Transaction.amount))
+        .where(Transaction.linked_to.like("ra:%"))
+        .group_by(Transaction.linked_to)
     )
+    if company_id is not None:
+        ra_stmt = ra_stmt.join(Project, RABill.project_id == Project.id).where(
+            Project.company_id == company_id
+        )
+        paid_stmt = paid_stmt.join(Project, Transaction.project_id == Project.id).where(
+            Project.company_id == company_id
+        )
+
+    rows = (await db.execute(ra_stmt)).scalars().all()
+    paid_map = dict((await db.execute(paid_stmt)).all())
 
     result = []
 
@@ -1253,7 +1286,13 @@ async def list_transactions(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
 ):
-    rows = (await db.execute(select(Transaction).order_by(Transaction.created_at.desc()))).scalars().all()
+    company_id = _resolve_tenant_company_id(current_user)
+    stmt = select(Transaction).order_by(Transaction.created_at.desc())
+    if company_id is not None:
+        stmt = stmt.join(Project, Transaction.project_id == Project.id).where(
+            Project.company_id == company_id
+        )
+    rows = (await db.execute(stmt)).scalars().all()
     return rows
 
 
@@ -1262,18 +1301,24 @@ async def payable_summary(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
 ):
-    rows = (await db.execute(select(RABill).order_by(RABill.created_at.desc()))).scalars().all()
+    company_id = _resolve_tenant_company_id(current_user)
 
-    #  single query for all payments
-    paid_map = dict(
-        (
-            await db.execute(
-                select(Transaction.linked_to, func.sum(Transaction.amount))
-                .where(Transaction.linked_to.like("ra:%"))
-                .group_by(Transaction.linked_to)
-            )
-        ).all()
+    ra_stmt = select(RABill).order_by(RABill.created_at.desc())
+    paid_stmt = (
+        select(Transaction.linked_to, func.sum(Transaction.amount))
+        .where(Transaction.linked_to.like("ra:%"))
+        .group_by(Transaction.linked_to)
     )
+    if company_id is not None:
+        ra_stmt = ra_stmt.join(Project, RABill.project_id == Project.id).where(
+            Project.company_id == company_id
+        )
+        paid_stmt = paid_stmt.join(Project, Transaction.project_id == Project.id).where(
+            Project.company_id == company_id
+        )
+
+    rows = (await db.execute(ra_stmt)).scalars().all()
+    paid_map = dict((await db.execute(paid_stmt)).all())
 
     total = Decimal(0)
     paid = Decimal(0)
@@ -1324,11 +1369,13 @@ async def payables_by_date(
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session),
 ):
-    rows = (
-        (await db.execute(select(RABill).where(RABill.bill_date.between(start, end))))
-        .scalars()
-        .all()
-    )
+    company_id = _resolve_tenant_company_id(current_user)
+    stmt = select(RABill).where(RABill.bill_date.between(start, end))
+    if company_id is not None:
+        stmt = stmt.join(Project, RABill.project_id == Project.id).where(
+            Project.company_id == company_id
+        )
+    rows = (await db.execute(stmt)).scalars().all()
 
     return rows
 
@@ -3705,6 +3752,8 @@ async def vendor_payables_aging(
     from sqlalchemy import and_, or_
     from datetime import date, timedelta
     
+    company_id = _resolve_tenant_company_id(current_user)
+
     today = as_of_date or date.today()
     date_30 = today - timedelta(days=30)
     date_60 = today - timedelta(days=60)
@@ -3735,6 +3784,8 @@ async def vendor_payables_aging(
         ).label("days_90_plus")
     ).outerjoin(Supplier, VendorBill.supplier_id == Supplier.id).where(VendorBill.status != "REJECTED")
     
+    if company_id is not None:
+        query = query.where(VendorBill.company_id == company_id)
     if supplier_id:
         query = query.where(VendorBill.supplier_id == supplier_id)
     if project_id:
@@ -3818,6 +3869,8 @@ async def billing_vs_payments_reconciliation(
     from sqlalchemy.orm import selectinload
     from datetime import datetime, time, timedelta
     
+    company_id = _resolve_tenant_company_id(current_user)
+
     # 1. SUMMARY TOTALS
     inv_sum_q = select(
         func.sum(Invoice.total_amount).label('tot'),
@@ -3835,6 +3888,15 @@ async def billing_vs_payments_reconciliation(
         Transaction.invoice_id == None,
         Transaction.linked_to == None
     )
+
+    if company_id is not None:
+        inv_sum_q = inv_sum_q.where(Invoice.company_id == company_id)
+        ra_sum_q = ra_sum_q.join(Project, RABill.project_id == Project.id).where(
+            Project.company_id == company_id
+        )
+        unalloc_q = unalloc_q.join(Project, Transaction.project_id == Project.id).where(
+            Project.company_id == company_id
+        )
     
     if project_id:
         inv_sum_q = inv_sum_q.where(Invoice.project_id == project_id)
@@ -3869,6 +3931,7 @@ async def billing_vs_payments_reconciliation(
     # 2. ITEMS PAGINATION
     # Invoices count
     inv_count_q = select(func.count(Invoice.id)).where(Invoice.status != "CANCELLED")
+    if company_id is not None: inv_count_q = inv_count_q.where(Invoice.company_id == company_id)
     if project_id: inv_count_q = inv_count_q.where(Invoice.project_id == project_id)
     if start_date: inv_count_q = inv_count_q.where(Invoice.created_at >= datetime.combine(start_date, time.min))
     if end_date: inv_count_q = inv_count_q.where(Invoice.created_at < datetime.combine(end_date + timedelta(days=1), time.min))
@@ -3879,6 +3942,7 @@ async def billing_vs_payments_reconciliation(
     if skip < inv_count:
         inv_limit = min(limit, inv_count - skip)
         inv_q = select(Invoice, Project).outerjoin(Project, Invoice.project_id == Project.id).options(selectinload(Project.owner)).where(Invoice.status != "CANCELLED")
+        if company_id is not None: inv_q = inv_q.where(Invoice.company_id == company_id)
         if project_id: inv_q = inv_q.where(Invoice.project_id == project_id)
         if start_date: inv_q = inv_q.where(Invoice.created_at >= datetime.combine(start_date, time.min))
         if end_date: inv_q = inv_q.where(Invoice.created_at < datetime.combine(end_date + timedelta(days=1), time.min))
@@ -3906,6 +3970,7 @@ async def billing_vs_payments_reconciliation(
         ra_skip = max(0, skip - inv_count)
         ra_limit = limit - len(items)
         ra_q = select(RABill, Project).outerjoin(Project, RABill.project_id == Project.id).options(selectinload(Project.owner)).where(RABill.status != "CANCELLED")
+        if company_id is not None: ra_q = ra_q.where(Project.company_id == company_id)
         if project_id: ra_q = ra_q.where(RABill.project_id == project_id)
         if start_date: ra_q = ra_q.where(RABill.bill_date >= start_date)
         if end_date: ra_q = ra_q.where(RABill.bill_date <= end_date)

@@ -96,6 +96,28 @@ def _hash_otp(otp: str, secret_key: str) -> str:
     return hmac.new(secret_key.encode("utf-8"), otp.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+async def _ensure_grn_not_billed(db: AsyncSession, grn: GoodsReceiptNote) -> None:
+    """Prevent GRN cancellation if an active (non-REJECTED) VendorBill references this GRN."""
+    if not grn.grn_number:
+        return
+    from app.models.accountant import VendorBill
+
+    vb_stmt = select(VendorBill).where(
+        VendorBill.company_id == grn.company_id,
+        VendorBill.grn_number == grn.grn_number,
+        VendorBill.status != "REJECTED",
+    )
+    linked_bill = (await db.execute(vb_stmt)).scalar_one_or_none()
+    if linked_bill:
+        raise AppError(
+            status_code=400,
+            message=(
+                f"Cannot cancel GRN {grn.grn_number}: active Vendor Bill "
+                f"{linked_bill.bill_number} (status: {linked_bill.status}) references this GRN."
+            ),
+        )
+
+
 async def request_cancellation_otp(
     db: AsyncSession,
     company_id: int,
@@ -139,6 +161,7 @@ async def request_cancellation_otp(
             raise NotFoundError(f"Goods Receipt Note {document_id} not found")
         if grn.status == "CANCELLED":
             raise AppError(status_code=400, message="GRN is already cancelled")
+        await _ensure_grn_not_billed(db, grn)
         # Area C: Guard against negative stock and batch depletion before initiating cancellation
         if grn.status == "POSTED":
             for item in grn.items:
@@ -329,6 +352,9 @@ async def verify_and_execute_cancellation(
         )
         grn = (await db.execute(grn_stmt)).scalar_one_or_none()
         if grn:
+            if grn.status == "CANCELLED":
+                raise AppError(status_code=400, message="GRN is already cancelled")
+            await _ensure_grn_not_billed(db, grn)
             if grn.status == "POSTED":
                 batches = await _ensure_grn_batches_intact(db, grn, lock=True)
                 for item in grn.items:

@@ -1,7 +1,7 @@
 from typing import Optional
 from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select, func, case
+from sqlalchemy import select, func, case, delete
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import date
@@ -61,6 +61,110 @@ async def _get_work_order_billed_qty(db: AsyncSession, work_order_id: int) -> De
     return Decimal(str(qty or 0))
 
 
+async def release_measurement_if_unbilled(
+    db: AsyncSession,
+    measurement_id: Optional[int],
+    exclude_bill_id: Optional[int] = None,
+) -> None:
+    """Revert FinalMeasurement status from BILLED back to APPROVED when no active bill/invoice remains."""
+    if not measurement_id:
+        return
+
+    from app.models.final_measurement import FinalMeasurement
+    from app.models.invoice import Invoice
+    from app.core.enums import InvoiceSourceType, InvoiceStatus
+
+    measurement = await db.get(FinalMeasurement, measurement_id)
+    if not measurement or measurement.status != "BILLED":
+        return
+
+    other_bill_stmt = select(RABill.id).where(
+        RABill.measurement_id == measurement_id,
+        RABill.status != "Rejected",
+    )
+    if exclude_bill_id is not None:
+        other_bill_stmt = other_bill_stmt.where(RABill.id != exclude_bill_id)
+    if await db.scalar(other_bill_stmt):
+        return
+
+    active_invoice = await db.scalar(
+        select(Invoice.id).where(
+            Invoice.source_type == InvoiceSourceType.MEASUREMENT,
+            Invoice.reference_id == measurement_id,
+            Invoice.status != InvoiceStatus.CANCELLED,
+        )
+    )
+    if active_invoice:
+        return
+
+    measurement.status = "APPROVED"
+
+
+async def post_ra_bill_approval_journal(
+    db: AsyncSession,
+    *,
+    bill: RABill,
+    company_id: int,
+    created_by: int,
+) -> JournalEntry:
+    """Idempotently post the RA Bill approval JournalEntry (J-RAB-{bill.id})."""
+    journal_number = f"J-RAB-{bill.id}"
+    existing_je = await db.scalar(
+        select(JournalEntry).where(JournalEntry.journal_number == journal_number)
+    )
+    if existing_je:
+        return existing_je
+
+    je = JournalEntry(
+        entry_type="Invoice",
+        journal_number=journal_number,
+        entry_date=date.today(),
+        description=f"RA Bill {bill.bill_number} Approved",
+        status="Posted",
+        created_by=created_by,
+    )
+    db.add(je)
+    await db.flush()
+
+    ar_acc = await get_accounts_receivable(db, company_id=company_id)
+    rev_acc = await get_revenue_account(db, company_id=company_id)
+
+    db.add(
+        JournalLine(
+            entry_id=je.id,
+            account_id=ar_acc.id,
+            debit=bill.total_amount,
+            credit=Decimal(0),
+        )
+    )
+    db.add(
+        JournalLine(
+            entry_id=je.id,
+            account_id=rev_acc.id,
+            debit=Decimal(0),
+            credit=bill.gross_amount,
+        )
+    )
+
+    gst_amount = (Decimal(str(bill.net_amount or 0)) * Decimal(str(bill.gst_percent or 0))) / Decimal("100")
+    if gst_amount > 0:
+        from app.utils.accounting import resolve_tax_accounts
+
+        gst_acc = await resolve_tax_accounts(
+            db, "output_gst", company_id=company_id
+        )
+        db.add(
+            JournalLine(
+                entry_id=je.id,
+                account_id=gst_acc.id,
+                debit=Decimal(0),
+                credit=gst_amount,
+            )
+        )
+
+    return je
+
+
 # ======================
 # CREATE
 # ======================
@@ -73,7 +177,7 @@ async def create_ra_bill(
     from app.models.work_order import WorkOrder
     from app.models.final_measurement import FinalMeasurement
     from app.models.invoice import Invoice
-    from app.core.enums import InvoiceSourceType
+    from app.core.enums import InvoiceSourceType, InvoiceStatus
 
     project = await db.get(Project, payload.project_id)
 
@@ -126,6 +230,7 @@ async def create_ra_bill(
         existing_meas_bill = await db.scalar(
             select(RABill.id).where(
                 RABill.measurement_id == payload.measurement_id,
+                RABill.status != "Rejected",
             )
         )
         if existing_meas_bill:
@@ -135,6 +240,7 @@ async def create_ra_bill(
             select(Invoice.id).where(
                 Invoice.reference_id == payload.measurement_id,
                 Invoice.source_type == InvoiceSourceType.MEASUREMENT,
+                Invoice.status != InvoiceStatus.CANCELLED,
             )
         )
         if existing_meas_invoice:
@@ -567,6 +673,22 @@ async def delete_ra_bill(
         current_user=current_user,
     )
 
+    await release_measurement_if_unbilled(
+        db, getattr(obj, "measurement_id", None), exclude_bill_id=obj.id
+    )
+    await db.execute(
+        delete(Approval).where(
+            func.lower(Approval.entity_type) == "bill",
+            Approval.entity_id == obj.id,
+        )
+    )
+    await db.execute(
+        delete(OwnerTransaction).where(
+            OwnerTransaction.reference_type == "ra_bill",
+            OwnerTransaction.reference_id == obj.id,
+        )
+    )
+
     await db.delete(obj)
     await db.flush()
 
@@ -640,56 +762,13 @@ async def approve_bill(
 
     await db.flush()
 
-    # 3. Create Journal Entry
-    je = JournalEntry(
-        entry_type="Invoice",
-        journal_number=f"J-RAB-{obj.id}",
-        entry_date=date.today(),
-        description=f"RA Bill {obj.bill_number} Approved",
-        status="Posted",
+    # 3. Create Journal Entry (idempotent)
+    await post_ra_bill_approval_journal(
+        db,
+        bill=obj,
+        company_id=company_id,
         created_by=current_user.id,
     )
-    db.add(je)
-    await db.flush()
-
-    ar_acc = await get_accounts_receivable(db, company_id=company_id)
-    rev_acc = await get_revenue_account(db, company_id=company_id)
-
-    db.add(
-        JournalLine(
-            entry_id=je.id,
-            account_id=ar_acc.id,
-            debit=obj.total_amount,
-            credit=Decimal(0),
-        )
-    )
-
-    db.add(
-        JournalLine(
-            entry_id=je.id,
-            account_id=rev_acc.id,
-            debit=Decimal(0),
-            credit=obj.gross_amount,
-        )
-    )
-
-    gst_amount = (obj.net_amount * obj.gst_percent) / 100
-
-    if gst_amount > 0:
-        from app.utils.accounting import resolve_tax_accounts
-
-        gst_acc = await resolve_tax_accounts(
-            db, "output_gst", company_id=company_id
-        )
-
-        db.add(
-            JournalLine(
-                entry_id=je.id,
-                account_id=gst_acc.id,
-                debit=Decimal(0),
-                credit=gst_amount,
-            )
-        )
 
     try:
         await db.commit()
