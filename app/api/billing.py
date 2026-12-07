@@ -50,6 +50,17 @@ BILLING_WRITE_ROLES = [
 router = APIRouter(prefix="/billing", tags=["Billing"])
 
 
+async def _get_work_order_billed_qty(db: AsyncSession, work_order_id: int) -> Decimal:
+    """Return total active (non-Rejected) billed quantity for a Work Order."""
+    qty = await db.scalar(
+        select(func.coalesce(func.sum(RABill.quantity), Decimal("0.000"))).where(
+            RABill.work_order_id == work_order_id,
+            RABill.status != "Rejected",
+        )
+    )
+    return Decimal(str(qty or 0))
+
+
 # ======================
 # CREATE
 # ======================
@@ -166,14 +177,7 @@ async def create_ra_bill(
         if payload.quantity > work_order.completed_quantity:
             raise ValidationError("Billing exceeds completed work")
 
-        total_billed = (
-            await db.scalar(
-                select(func.sum(RABill.quantity)).where(
-                    RABill.work_order_id == payload.work_order_id
-                )
-            )
-            or Decimal("0")
-        )
+        total_billed = await _get_work_order_billed_qty(db, payload.work_order_id)
 
         if total_billed + payload.quantity > work_order.completed_quantity:
             raise ValidationError("Total billing exceeds completed quantity")
@@ -273,14 +277,7 @@ async def create_ra_bill(
                 (obj.quantity / work_order.total_quantity) * 100
             )
 
-        total_billed_qty = (
-            await db.scalar(
-                select(func.sum(RABill.quantity)).where(
-                    RABill.work_order_id == obj.work_order_id
-                )
-            )
-            or Decimal("0")
-        )
+        total_billed_qty = await _get_work_order_billed_qty(db, obj.work_order_id)
 
         remaining_qty = work_order.total_quantity - total_billed_qty
         available_qty = work_order.completed_quantity - total_billed_qty
@@ -367,11 +364,7 @@ async def list_ra_bills(
                 if work_order.total_quantity:
                     progress = float((r.quantity / work_order.total_quantity) * 100)
 
-                total_billed_qty = await db.scalar(
-                    select(func.sum(RABill.quantity)).where(
-                        RABill.work_order_id == r.work_order_id
-                    )
-                ) or Decimal("0")
+                total_billed_qty = await _get_work_order_billed_qty(db, r.work_order_id)
 
                 remaining_qty = work_order.total_quantity - total_billed_qty
                 available_qty = work_order.completed_quantity - total_billed_qty
@@ -438,11 +431,7 @@ async def get_ra_bill(
             if work_order.total_quantity:
                 progress = float((obj.quantity / work_order.total_quantity) * 100)
 
-            total_billed_qty = await db.scalar(
-                select(func.sum(RABill.quantity)).where(
-                    RABill.work_order_id == obj.work_order_id
-                )
-            ) or Decimal("0")
+            total_billed_qty = await _get_work_order_billed_qty(db, obj.work_order_id)
 
             remaining_qty = work_order.total_quantity - total_billed_qty
             available_qty = work_order.completed_quantity - total_billed_qty
@@ -657,7 +646,8 @@ async def approve_bill(
         journal_number=f"J-RAB-{obj.id}",
         entry_date=date.today(),
         description=f"RA Bill {obj.bill_number} Approved",
-        status="Posted"
+        status="Posted",
+        created_by=current_user.id,
     )
     db.add(je)
     await db.flush()
@@ -876,14 +866,7 @@ async def generate_ra_bill_from_work_order(
 
     await assert_project_access(db, project_id=work_order.project_id, current_user=current_user)
 
-    already_billed = (
-        await db.scalar(
-            select(func.coalesce(func.sum(RABill.quantity), Decimal("0.000"))).where(
-                RABill.work_order_id == work_order_id
-            )
-        )
-        or Decimal("0.000")
-    )
+    already_billed = await _get_work_order_billed_qty(db, work_order_id)
     completed_qty = Decimal(str(work_order.completed_quantity or 0))
     available_qty = completed_qty - already_billed
 

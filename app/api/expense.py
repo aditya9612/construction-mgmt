@@ -6,11 +6,10 @@ import hashlib
 import json
 from sqlalchemy import or_, select, func
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.core.enums import OwnerReferenceType, OwnerTransactionType
+from app.core.enums import AccountType, InvoiceStatus, OwnerReferenceType, OwnerTransactionType
 from app.db.session import get_db_session
 from app.models.expense import Expense
 from app.models.invoice import Invoice
-from app.core.enums import InvoiceStatus
 from app.models.project import Project
 from app.models.owner import OwnerTransaction
 from app.schemas.expense import (
@@ -20,7 +19,7 @@ from app.schemas.expense import (
     BOQComparisonRow
 )
 from app.models.accountant import JournalEntry, JournalLine, Account
-from app.utils.accounting import get_primary_cash_account
+from app.utils.accounting import _get_or_create_company_account, get_primary_cash_account
 from app.utils.helpers import NotFoundError
 from app.core.logger import logger
 
@@ -57,6 +56,37 @@ EXPENSE_WRITE_ROLES = [
 ]
 
 router = APIRouter(prefix="/expenses", tags=["expenses"])
+
+
+async def _resolve_expense_accounts(
+    db: AsyncSession, company_id: Optional[int]
+) -> tuple[Account, Account]:
+    """Resolve company-scoped GENERAL_EXPENSE and CASH accounts with auto-seed fallback."""
+    if company_id is not None:
+        expense_acc = await _get_or_create_company_account(
+            db,
+            code="GENERAL_EXPENSE",
+            name="General Expense",
+            account_type=AccountType.EXPENSE,
+            company_id=company_id,
+        )
+        try:
+            cash_acc = await get_primary_cash_account(db, company_id=company_id)
+        except ValueError:
+            cash_acc = await _get_or_create_company_account(
+                db,
+                code="CASH",
+                name="Primary Cash",
+                account_type=AccountType.ASSET,
+                company_id=company_id,
+            )
+        return expense_acc, cash_acc
+
+    expense_acc = await db.scalar(select(Account).where(Account.code == "GENERAL_EXPENSE"))
+    if not expense_acc:
+        raise HTTPException(status_code=400, detail="GENERAL_EXPENSE account is not configured.")
+    cash_acc = await get_primary_cash_account(db)
+    return expense_acc, cash_acc
 
 
 @router.post("", response_model=ExpenseOut)
@@ -145,15 +175,8 @@ async def create_expense(
         db.add(owner_transaction)
 
         # ----------------- JOURNAL POSTING -----------------
-        # DR Expense Account
-        # DR GST Input Account (if GST exists) -> assuming no gst field for now on Expense, UI says "GST"
-        # CR Bank/Cash/Vendor Payable
-        # We will dynamically find Expense account or fallback
-        expense_acc = await db.scalar(select(Account).where(Account.code == 'GENERAL_EXPENSE'))
-        if not expense_acc:
-            raise HTTPException(status_code=400, detail="GENERAL_EXPENSE account is not configured.")
-
-        cash_acc = await get_primary_cash_account(db)
+        exp_company_id = project.company_id or current_user.company_id
+        expense_acc, cash_acc = await _resolve_expense_accounts(db, exp_company_id)
 
         if expense_acc and cash_acc:
             je = JournalEntry(
@@ -161,7 +184,8 @@ async def create_expense(
                 journal_number=f"J-EXP-{obj.id}",
                 entry_date=obj.expense_date,
                 description=obj.description or f"Expense {obj.id}",
-                status="Posted"
+                status="Posted",
+                created_by=current_user.id,
             )
             db.add(je)
             await db.flush()
@@ -387,7 +411,8 @@ async def update_expense(
                 journal_number=f"J-EXP-{obj.id}-REV-{timestamp}",
                 entry_date=current_journal.entry_date,  # MUST use original date
                 description=f"Reversal of {current_journal.journal_number}",
-                status="Posted"
+                status="Posted",
+                created_by=current_user.id,
             )
             db.add(rev_je)
             await db.flush()
@@ -409,10 +434,8 @@ async def update_expense(
                 raise HTTPException(status_code=500, detail="Reversal journal unbalanced")
 
             # 3. Create Corrected Journal
-            expense_acc = await db.scalar(select(Account).where(Account.code == 'GENERAL_EXPENSE'))
-            if not expense_acc:
-                raise HTTPException(status_code=400, detail="GENERAL_EXPENSE account is not configured.")
-            cash_acc = await get_primary_cash_account(db)
+            exp_company_id = project.company_id or current_user.company_id
+            expense_acc, cash_acc = await _resolve_expense_accounts(db, exp_company_id)
 
             if expense_acc and cash_acc:
                 new_je = JournalEntry(
@@ -420,7 +443,8 @@ async def update_expense(
                     journal_number=f"J-EXP-{obj.id}-V-{timestamp}",
                     entry_date=obj.expense_date, # NEW date
                     description=obj.description or f"Expense {obj.id} (Corrected)",
-                    status="Posted"
+                    status="Posted",
+                    created_by=current_user.id,
                 )
                 db.add(new_je)
                 await db.flush()
@@ -509,7 +533,8 @@ async def delete_expense(
                 entry_date=active_journal.entry_date,
                 entry_type='Auto',
                 description=f"Delete Reversal - Expense {obj.id}",
-                status="Posted"
+                status="Posted",
+                created_by=current_user.id,
             )
             db.add(final_rev_je)
             await db.flush()

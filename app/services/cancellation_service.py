@@ -439,21 +439,28 @@ async def verify_and_execute_cancellation(
                 rate = mat.purchase_rate or Decimal("0.00")
                 rev_amount = (issue.quantity * rate).quantize(Decimal("0.01"))
 
+                cancel_ref = f"CANCEL-{issue.issue_number}"
                 mat_tx = MaterialTransaction(
                     material_id=mat.id,
+                    project_id=issue.project_id,
+                    boq_item_id=issue.boq_item_id,
                     type=TransactionType.ADJUSTMENT,
                     quantity=issue.quantity,
                     rate=rate,
                     total_amount=rev_amount,
+                    reference_id=cancel_ref,
                 )
                 db.add(mat_tx)
 
                 ledger = MaterialLedger(
                     material_id=mat.id,
+                    project_id=issue.project_id,
+                    boq_item_id=issue.boq_item_id,
                     type=TransactionType.ADJUSTMENT,
                     quantity=issue.quantity,
                     rate=rate,
                     total_amount=rev_amount,
+                    reference_id=cancel_ref,
                 )
                 db.add(ledger)
 
@@ -484,6 +491,20 @@ async def verify_and_execute_cancellation(
                     batch.status = "ACTIVE"
 
             issue.status = "CANCELLED"
+            await db.flush()
+
+            if getattr(issue, "boq_item_id", None) is not None:
+                from app.utils.boq_calc import recalculate_boq_actuals
+
+                try:
+                    await recalculate_boq_actuals(db, boq_id=issue.boq_item_id, lock=True)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not recalculate BOQ %s actuals on MIN cancellation %s: %s",
+                        issue.boq_item_id,
+                        issue.issue_number,
+                        exc,
+                    )
 
     elif req.document_type == "DAILY_STOCK":
         dsr_stmt = (

@@ -9,6 +9,7 @@ import io, csv
 
 from app.db.session import get_db_session
 from app.core.dependencies import require_permission, require_feature
+from app.core.enums import AccountType
 from app.core.logger import logger
 from app.models.user import UserRole
 from app.models.user import User
@@ -22,7 +23,11 @@ from app.schemas.payroll import (
     StaffSalaryProcessRequest,
     StaffSalaryRegisterOut,
 )
-from app.utils.accounting import get_payroll_account, get_primary_cash_account
+from app.utils.accounting import (
+    _get_or_create_company_account,
+    get_payroll_account,
+    get_primary_cash_account,
+)
 
 router = APIRouter(
     prefix="/accountant/payroll",
@@ -208,18 +213,40 @@ async def process_staff_salary(
     if existing:
         raise HTTPException(status_code=400, detail="Salary already processed for this month")
 
-    # 4. Get Payroll Account Mapping
+    payroll_company_id = proj.company_id or current_user.company_id
+
+    # 4. Get Payroll Account Mapping (with company-scoped fallback)
     try:
-        staff_acc = await get_payroll_account(db, "staff_salary_account_id")
+        staff_acc = await get_payroll_account(
+            db, "staff_salary_account_id", company_id=payroll_company_id
+        )
     except ValueError:
-        raise HTTPException(status_code=400, detail="Payroll account mapping not configured")
+        if payroll_company_id is not None:
+            staff_acc = await _get_or_create_company_account(
+                db,
+                code="SALARY_EXPENSE",
+                name="Staff Salary Expense",
+                account_type=AccountType.EXPENSE,
+                company_id=payroll_company_id,
+            )
+        else:
+            raise HTTPException(status_code=400, detail="Payroll account mapping not configured")
 
     # 5. Resolve Payment Account
     if payload.payment_mode == "cash":
         try:
-            pay_acc = await get_primary_cash_account(db)
+            pay_acc = await get_primary_cash_account(db, company_id=payroll_company_id)
         except ValueError:
-            raise HTTPException(status_code=400, detail="Primary cash account not configured")
+            if payroll_company_id is not None:
+                pay_acc = await _get_or_create_company_account(
+                    db,
+                    code="CASH",
+                    name="Primary Cash",
+                    account_type=AccountType.ASSET,
+                    company_id=payroll_company_id,
+                )
+            else:
+                raise HTTPException(status_code=400, detail="Primary cash account not configured")
     else:
         if not payload.bank_account_id:
             raise HTTPException(status_code=400, detail="Bank account required for bank payment")

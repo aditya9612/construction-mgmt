@@ -2666,13 +2666,36 @@ async def pay_wage_record(
     )
     db.add(txn)
 
-    entry = JournalEntry(description="Salary Payment")
+    entry = JournalEntry(
+        description="Salary Payment",
+        entry_type="Payment",
+        entry_date=date.today(),
+        status="Posted",
+        created_by=current_user.id,
+    )
     db.add(entry)
     await db.flush()
 
-    wages_payable_acc = await db.scalar(
-        select(Account).where(Account.code == "WAGES_PAYABLE")
+    wage_project = (
+        await db.get(Project, wage_record.project_id)
+        if wage_record.project_id
+        else None
     )
+    wage_company_id = (
+        wage_project.company_id if wage_project else None
+    ) or current_user.company_id
+
+    wages_payable_stmt = select(Account).where(Account.code == "WAGES_PAYABLE")
+    if wage_company_id is not None:
+        wages_payable_acc = await db.scalar(
+            wages_payable_stmt.where(Account.company_id == wage_company_id)
+        )
+        if not wages_payable_acc:
+            wages_payable_acc = await db.scalar(
+                wages_payable_stmt.where(Account.company_id.is_(None))
+            )
+    else:
+        wages_payable_acc = await db.scalar(wages_payable_stmt)
     if not wages_payable_acc:
         raise HTTPException(
             status_code=400, detail="WAGES_PAYABLE account is not configured."
@@ -2685,9 +2708,10 @@ async def pay_wage_record(
             )
         from app.models.accountant import BankAccount
 
-        bank_acc = await db.scalar(
-            select(BankAccount).where(BankAccount.id == wage_record.bank_account_id)
-        )
+        bank_stmt = select(BankAccount).where(BankAccount.id == wage_record.bank_account_id)
+        if wage_company_id is not None:
+            bank_stmt = bank_stmt.where(BankAccount.company_id == wage_company_id)
+        bank_acc = await db.scalar(bank_stmt)
         if not bank_acc:
             raise NotFoundError("Bank account not found")
         credit_account_id = bank_acc.account_id
@@ -2695,7 +2719,7 @@ async def pay_wage_record(
         from app.utils.accounting import get_primary_cash_account
 
         try:
-            cash_acc = await get_primary_cash_account(db)
+            cash_acc = await get_primary_cash_account(db, company_id=wage_company_id)
             credit_account_id = cash_acc.id
         except ValueError:
             raise HTTPException(

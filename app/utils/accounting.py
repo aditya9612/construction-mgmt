@@ -1,3 +1,4 @@
+from datetime import date
 from decimal import Decimal
 from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,24 +10,40 @@ async def auto_post_journal(
     amount: float,
     debit_code: str,
     credit_code: str,
-    description: str
+    description: str,
+    company_id: Optional[int] = None,
+    created_by: Optional[int] = None,
+    entry_type: str = "Auto",
+    entry_date: Optional[date] = None,
 ) -> Optional[JournalEntry]:
     """
     Automatically creates a balanced journal entry if both accounts are found.
+    Scopes account resolution to company_id when provided.
     """
     if amount <= 0:
         return None
 
-    # Fetch accounts by code
-    debit_acc = await db.scalar(select(Account).where(Account.code == debit_code))
-    credit_acc = await db.scalar(select(Account).where(Account.code == credit_code))
+    debit_stmt = select(Account).where(Account.code == debit_code)
+    credit_stmt = select(Account).where(Account.code == credit_code)
+    if company_id is not None:
+        debit_stmt = debit_stmt.where(Account.company_id == company_id)
+        credit_stmt = credit_stmt.where(Account.company_id == company_id)
+
+    debit_acc = await db.scalar(debit_stmt)
+    credit_acc = await db.scalar(credit_stmt)
 
     if not debit_acc or not credit_acc:
         # Cannot post if accounts don't exist
         return None
 
     # Create Journal Entry
-    je = JournalEntry(description=description)
+    je = JournalEntry(
+        description=description,
+        entry_type=entry_type,
+        entry_date=entry_date or date.today(),
+        status="Posted",
+        created_by=created_by,
+    )
     db.add(je)
     await db.flush()
 
@@ -69,56 +86,111 @@ async def get_primary_cash_account(
 
     if settings and settings.primary_cash_account_id:
         cash_acc = await db.get(Account, settings.primary_cash_account_id)
-        if cash_acc and (company_id is None or cash_acc.company_id == company_id):
+        if cash_acc and (
+            company_id is None or cash_acc.company_id in (company_id, None)
+        ):
             return cash_acc
 
-    # Fallback to standard Cash account by code (strictly scoped when company_id is provided)
-    cash_by_code_stmt = select(Account).where(Account.code == "CASH")
+    # Fallback to standard Cash account by code (strictly scoped first, then legacy global)
     if company_id is not None:
-        cash_by_code_stmt = cash_by_code_stmt.where(Account.company_id == company_id)
-    cash_acc = await db.scalar(cash_by_code_stmt)
-    if cash_acc:
-        return cash_acc
+        cash_acc = await db.scalar(
+            select(Account).where(
+                Account.code == "CASH",
+                Account.company_id == company_id,
+            )
+        )
+        if cash_acc:
+            return cash_acc
+        cash_acc = await db.scalar(
+            select(Account).where(
+                Account.code == "CASH",
+                Account.company_id.is_(None),
+            )
+        )
+        if cash_acc:
+            return cash_acc
+    else:
+        cash_acc = await db.scalar(select(Account).where(Account.code == "CASH"))
+        if cash_acc:
+            return cash_acc
 
     raise ValueError("Primary Cash Account is not configured.")
 
 
-async def get_petty_cash_account(db: AsyncSession) -> Account:
+async def get_petty_cash_account(
+    db: AsyncSession, company_id: Optional[int] = None
+) -> Account:
     """
-    Resolves the petty cash account for the system.
-    1. Checks CompanySettings.petty_cash_account_id
-    2. Raises ValueError if missing
+    Resolves the petty cash account for the company/system.
+    1. Checks CompanySettings.petty_cash_account_id (filtered by company_id if provided)
+    2. Falls back to Account with code 'PETTY_CASH'
+    3. Raises ValueError if missing
     """
     from app.models.settings import CompanySettings
-    
-    settings = await db.scalar(select(CompanySettings))
-    
+
+    stmt = select(CompanySettings)
+    if company_id is not None:
+        stmt = stmt.where(CompanySettings.company_id == company_id)
+    settings = await db.scalar(stmt)
+
     if settings and settings.petty_cash_account_id:
         cash_acc = await db.get(Account, settings.petty_cash_account_id)
+        if cash_acc and (
+            company_id is None or cash_acc.company_id in (company_id, None)
+        ):
+            return cash_acc
+
+    if company_id is not None:
+        cash_acc = await db.scalar(
+            select(Account).where(
+                Account.code == "PETTY_CASH",
+                Account.company_id == company_id,
+            )
+        )
+        if cash_acc:
+            return cash_acc
+        cash_acc = await db.scalar(
+            select(Account).where(
+                Account.code == "PETTY_CASH",
+                Account.company_id.is_(None),
+            )
+        )
+        if cash_acc:
+            return cash_acc
+    else:
+        cash_acc = await db.scalar(select(Account).where(Account.code == "PETTY_CASH"))
         if cash_acc:
             return cash_acc
 
     raise ValueError("Petty cash account not configured.")
 
-async def get_payroll_account(db: AsyncSession, account_field_name: str) -> Account:
+
+async def get_payroll_account(
+    db: AsyncSession, account_field_name: str, company_id: Optional[int] = None
+) -> Account:
     """
-    Resolves a payroll account from CompanySettings.
+    Resolves a payroll account from CompanySettings (scoped by company_id when provided).
     Raises ValueError if missing.
     """
     from app.models.settings import CompanySettings
-    
-    settings = await db.scalar(select(CompanySettings))
+
+    stmt = select(CompanySettings)
+    if company_id is not None:
+        stmt = stmt.where(CompanySettings.company_id == company_id)
+    settings = await db.scalar(stmt)
     if not settings:
         raise ValueError("CompanySettings not configured.")
-        
+
     account_id = getattr(settings, account_field_name, None)
     if not account_id:
         raise ValueError(f"Payroll account '{account_field_name}' not configured in CompanySettings.")
-        
+
     account = await db.get(Account, account_id)
-    if not account:
+    if not account or (
+        company_id is not None and account.company_id not in (company_id, None)
+    ):
         raise ValueError(f"Account ID {account_id} for '{account_field_name}' not found.")
-        
+
     return account
 
 from fastapi import HTTPException

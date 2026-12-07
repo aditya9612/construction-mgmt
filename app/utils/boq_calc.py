@@ -2,7 +2,7 @@ from decimal import Decimal
 from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import func
+from sqlalchemy import func, or_
 
 from app.models.boq import BOQ
 from app.models.material import MaterialTransaction
@@ -45,7 +45,10 @@ async def recalculate_boq_actuals(db: AsyncSession, boq_id: int, lock: bool = Tr
     ).where(
         MaterialTransaction.boq_item_id == boq_id,
         MaterialTransaction.type.in_(["ADJUSTMENT", "RETURN"]),
-        MaterialTransaction.reference_id.like("MRN%"),
+        or_(
+            MaterialTransaction.reference_id.like("MRN%"),
+            MaterialTransaction.reference_id.like("CANCEL-%"),
+        ),
     )
     mat_ret_res = await db.execute(mat_return_stmt)
     mat_ret_cost, mat_ret_qty = mat_ret_res.first()

@@ -37,7 +37,7 @@ from app.models.owner import OwnerTransaction
 from app.models.boq import BOQ
 from app.models.accountant import Account, JournalEntry, JournalLine
 from app.utils.boq_calc import recalculate_boq_actuals
-from app.utils.accounting import get_primary_cash_account
+from app.utils.accounting import _get_or_create_company_account, get_primary_cash_account
 
 router = APIRouter(prefix="/attendance", tags=["Attendance"])
 logger = logging.getLogger(__name__)
@@ -406,13 +406,34 @@ async def check_out(
             journal_number = f"J-EXP-{expense_id}"
             existing_je = await db.scalar(select(JournalEntry).where(JournalEntry.journal_number == journal_number))
 
-            expense_acc = await db.scalar(select(Account).where(Account.code == "LABOUR_EXPENSE"))
-            if not expense_acc:
-                raise HTTPException(status_code=400, detail="LABOUR_EXPENSE account is not configured.")
+            att_project = await db.get(Project, attendance.project_id)
+            att_company_id = (
+                att_project.company_id if att_project else None
+            ) or current_user.company_id
 
-            wages_payable_acc = await db.scalar(select(Account).where(Account.code == "WAGES_PAYABLE"))
-            if not wages_payable_acc:
-                raise HTTPException(status_code=400, detail="WAGES_PAYABLE account is not configured.")
+            if att_company_id is not None:
+                expense_acc = await _get_or_create_company_account(
+                    db,
+                    code="LABOUR_EXPENSE",
+                    name="Labour Expense",
+                    account_type=AccountType.EXPENSE,
+                    company_id=att_company_id,
+                )
+                wages_payable_acc = await _get_or_create_company_account(
+                    db,
+                    code="WAGES_PAYABLE",
+                    name="Wages Payable",
+                    account_type=AccountType.LIABILITY,
+                    company_id=att_company_id,
+                )
+            else:
+                expense_acc = await db.scalar(select(Account).where(Account.code == "LABOUR_EXPENSE"))
+                if not expense_acc:
+                    raise HTTPException(status_code=400, detail="LABOUR_EXPENSE account is not configured.")
+
+                wages_payable_acc = await db.scalar(select(Account).where(Account.code == "WAGES_PAYABLE"))
+                if not wages_payable_acc:
+                    raise HTTPException(status_code=400, detail="WAGES_PAYABLE account is not configured.")
 
             if not existing_je:
                 je = JournalEntry(
@@ -420,7 +441,8 @@ async def check_out(
                     journal_number=journal_number,
                     entry_date=attendance.attendance_date,
                     description=f"Labour wage - {labour.id} - {attendance.attendance_date}",
-                    status="Posted"
+                    status="Posted",
+                    created_by=current_user.id,
                 )
                 db.add(je)
                 await db.flush()

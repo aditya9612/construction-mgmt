@@ -59,17 +59,23 @@ from app.core.dependencies import get_request_redis, require_permission
 from app.api.boq import assert_project_access_masked
 from app.models.settings import CompanySettings
 from app.core.enums import (
+    AccountType,
     InvoiceStatus,
     PaymentMethod,
     PaymentStatus,
     ProjectStatus,
 )
 from app.db.session import get_db_session
+from app.models.accountant import JournalEntry, JournalLine
 from app.models.client_payment import ClientPayment
 from app.models.invoice import Invoice
 from app.models.project import Project, ProjectMember
 from app.models.user import ActivityLog, User, UserRole
-from app.utils.accounting import auto_post_journal
+from app.utils.accounting import (
+    _get_or_create_company_account,
+    get_accounts_receivable,
+    get_primary_cash_account,
+)
 from app.utils.helpers import AppError
 
 logger = logging.getLogger(__name__)
@@ -2326,17 +2332,51 @@ async def verify_client_payment(
                 )
                 db.add(txn)
 
-                # Auto post journal
-                await auto_post_journal(
-                    db=db,
-                    amount=payment.amount,
-                    debit_code="1001",  # Cash/Bank
-                    credit_code="1200",  # Accounts Receivable
-                    description=f"Client payment {payment.payment_no} verified",
-                    # reference_type="client_payment",
-                    # reference_id=payment.id,
-                    # created_by=current_user.id,
+                # Post balanced receipt journal scoped to owning company
+                payment_company_id = (
+                    invoice.company_id
+                    or payment.company_id
+                    or current_user.company_id
                 )
+                if payment_company_id is not None:
+                    ar_acc = await get_accounts_receivable(db, company_id=payment_company_id)
+                    try:
+                        cash_acc = await get_primary_cash_account(db, company_id=payment_company_id)
+                    except ValueError:
+                        cash_acc = await _get_or_create_company_account(
+                            db,
+                            code="CASH",
+                            name="Primary Cash",
+                            account_type=AccountType.ASSET,
+                            company_id=payment_company_id,
+                        )
+
+                    je = JournalEntry(
+                        entry_type="Receipt",
+                        journal_number=f"J-CPAY-{payment.id}",
+                        entry_date=date.today(),
+                        description=f"Client payment {payment.payment_no} verified",
+                        status="Posted",
+                        created_by=current_user.id,
+                    )
+                    db.add(je)
+                    await db.flush()
+                    db.add_all(
+                        [
+                            JournalLine(
+                                entry_id=je.id,
+                                account_id=cash_acc.id,
+                                debit=payment.amount,
+                                credit=Decimal("0"),
+                            ),
+                            JournalLine(
+                                entry_id=je.id,
+                                account_id=ar_acc.id,
+                                debit=Decimal("0"),
+                                credit=payment.amount,
+                            ),
+                        ]
+                    )
 
             # Notify client
             if payment.client_user_id:

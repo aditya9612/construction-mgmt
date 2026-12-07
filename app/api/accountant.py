@@ -1034,14 +1034,14 @@ async def list_payment_requests(
             PaymentVoucher,
             Project.project_name,
             case(
-                (PaymentVoucher.party_type == "Supplier", Supplier.supplier_name),
+                (PaymentVoucher.party_type.in_(["Vendor", "Supplier"]), Supplier.supplier_name),
                 (PaymentVoucher.party_type == "Contractor", Contractor.name),
                 else_=None
             ).label("party_name")
         )
         .outerjoin(VendorBill, PaymentVoucher.vendor_bill_id == VendorBill.id)
         .outerjoin(Project, VendorBill.project_id == Project.id)
-        .outerjoin(Supplier, (PaymentVoucher.party_type == "Supplier") & (PaymentVoucher.supplier_id == Supplier.id))
+        .outerjoin(Supplier, (PaymentVoucher.party_type.in_(["Vendor", "Supplier"])) & (PaymentVoucher.supplier_id == Supplier.id))
         .outerjoin(Contractor, (PaymentVoucher.party_type == "Contractor") & (PaymentVoucher.contractor_id == Contractor.id))
         .order_by(PaymentVoucher.created_at.desc())
     )
@@ -1121,6 +1121,19 @@ async def pay_contractor(
     if not ra:
         raise NotFoundError("RA Bill not found")
 
+    project = await db.get(Project, ra.project_id) if ra.project_id else None
+    is_sa = getattr(current_user, "is_super_admin", False) is True
+    if (
+        not is_sa
+        and current_user.company_id is not None
+        and project is not None
+        and project.company_id != current_user.company_id
+    ):
+        raise NotFoundError("RA Bill not found")
+    ra_company_id = (
+        project.company_id if project else None
+    ) or current_user.company_id
+
     if ra.status not in ["Approved", "Partial", "Paid"]:
         raise ValidationError("Bill must be approved")
 
@@ -1141,33 +1154,45 @@ async def pay_contractor(
     if req_amount > pending_amount:
         raise ValidationError("Amount exceeds pending")
 
-    #  Get Account IDs (replace with your actual codes)
-    # Try multiple code patterns for contractor payable account
+    # Get Account IDs scoped to company_id
     contractor_acc = None
     for code in ["CONTRACTOR_PAYABLE", "LIA-001", "LIA-CONTRACTOR"]:
-        contractor_acc = await db.scalar(
-            select(Account.id).where(Account.code == code)
-        )
+        acc_stmt = select(Account.id).where(Account.code == code)
+        if ra_company_id is not None:
+            acc_stmt = acc_stmt.where(Account.company_id == ra_company_id)
+        contractor_acc = await db.scalar(acc_stmt)
         if contractor_acc:
             break
+    if not contractor_acc and ra_company_id is not None:
+        from app.utils.accounting import _get_or_create_company_account
+
+        created_acc = await _get_or_create_company_account(
+            db,
+            code="CONTRACTOR_PAYABLE",
+            name="Contractor Payable",
+            account_type=AccountType.LIABILITY,
+            company_id=ra_company_id,
+        )
+        contractor_acc = created_acc.id
     if not contractor_acc:
         from fastapi import HTTPException
         raise HTTPException(status_code=400, detail="Contractor liability account is not configured.")
 
-    # Try multiple code patterns for bank account
     bank_acc = None
-    for code in ["BANK", "BANK-001", "CASH-001"]:
-        bank_acc = await db.scalar(
-            select(Account.id).where(Account.code == code)
-        )
+    for code in ["BANK", "BANK-001", "CASH-001", "CASH"]:
+        bank_stmt = select(Account.id).where(Account.code == code)
+        if ra_company_id is not None:
+            bank_stmt = bank_stmt.where(Account.company_id == ra_company_id)
+        bank_acc = await db.scalar(bank_stmt)
         if bank_acc:
             break
     if not bank_acc:
-        # Fall back to any asset account
         from app.core.enums import AccountType as AT
-        bank_acc = await db.scalar(
-            select(Account.id).where(Account.type == AT.ASSET)
-        )
+
+        asset_stmt = select(Account.id).where(Account.type == AT.ASSET)
+        if ra_company_id is not None:
+            asset_stmt = asset_stmt.where(Account.company_id == ra_company_id)
+        bank_acc = await db.scalar(asset_stmt)
 
     if not contractor_acc or not bank_acc:
         raise ValidationError("Required accounts not configured")
@@ -1183,7 +1208,13 @@ async def pay_contractor(
     )
     db.add(txn)
 
-    entry = JournalEntry(description=f"Payment for RA {ra.id}")
+    entry = JournalEntry(
+        description=f"Payment for RA {ra.id}",
+        entry_type="Payment",
+        entry_date=date.today(),
+        status="Posted",
+        created_by=current_user.id,
+    )
     db.add(entry)
     await db.flush()  # get entry.id
 
@@ -1612,7 +1643,7 @@ async def get_cash_book_ledger(
     from app.utils.accounting import get_primary_cash_account
     from fastapi import HTTPException
     try:
-        cash_acc = await get_primary_cash_account(db)
+        cash_acc = await get_primary_cash_account(db, company_id=current_user.company_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Primary cash account not configured")
         
@@ -1628,7 +1659,7 @@ async def export_cash_book(
     from app.utils.accounting import get_primary_cash_account
     from fastapi import HTTPException
     try:
-        cash_acc = await get_primary_cash_account(db)
+        cash_acc = await get_primary_cash_account(db, company_id=current_user.company_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Primary cash account not configured")
         
@@ -1697,7 +1728,7 @@ async def create_petty_cash_transaction(
         raise ValidationError("Amount must be greater than 0")
 
     try:
-        cash_acc = await get_petty_cash_account(db)
+        cash_acc = await get_petty_cash_account(db, company_id=current_user.company_id)
     except ValueError:
         raise ValidationError("Petty cash account not configured")
 
@@ -1791,7 +1822,7 @@ async def get_petty_cash_ledger(
     from fastapi import HTTPException
     from app.models.accountant import JournalLine, JournalEntry, PettyCashTransaction
     try:
-        cash_acc = await get_petty_cash_account(db)
+        cash_acc = await get_petty_cash_account(db, company_id=current_user.company_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Petty cash account not configured")
         
@@ -1939,7 +1970,7 @@ async def create_journal_entry(
     if total_debit != total_credit:
         raise ValidationError("Debit and Credit must be equal")
 
-    entry = JournalEntry(description=payload.description)
+    entry = JournalEntry(description=payload.description, created_by=current_user.id)
     db.add(entry)
     await db.flush()
 
@@ -2103,7 +2134,7 @@ async def bank_summary(
 ):
     from app.utils.accounting import get_primary_cash_account
     try:
-        cash_acc = await get_primary_cash_account(db)
+        cash_acc = await get_primary_cash_account(db, company_id=current_user.company_id)
         cash_balance_query = await db.scalar(
             select(func.sum(JournalLine.debit - JournalLine.credit))
             .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
@@ -2860,11 +2891,13 @@ async def create_fund_transfer(
 
     # Post auto journal
     je = await auto_post_journal(
-        db, 
-        amount=payload.amount, 
-        debit_code=to_acc.code, 
-        credit_code=from_acc.code, 
-        description=f"Fund transfer: {payload.remarks}"
+        db,
+        amount=payload.amount,
+        debit_code=to_acc.code,
+        credit_code=from_acc.code,
+        description=f"Fund transfer: {payload.remarks}",
+        company_id=current_user.company_id,
+        created_by=current_user.id,
     )
 
     ft = FundTransfer(**payload.model_dump())

@@ -61,14 +61,14 @@ async def list_payment_vouchers(
             PaymentVoucher,
             Project.project_name,
             case(
-                (PaymentVoucher.party_type == "Supplier", Supplier.supplier_name),
+                (PaymentVoucher.party_type.in_(["Vendor", "Supplier"]), Supplier.supplier_name),
                 (PaymentVoucher.party_type == "Contractor", Contractor.name),
                 else_=None,
             ).label("party_name"),
         )
         .join(VendorBill, PaymentVoucher.vendor_bill_id == VendorBill.id)
         .outerjoin(Project, VendorBill.project_id == Project.id)
-        .outerjoin(Supplier, (PaymentVoucher.party_type == "Supplier") & (PaymentVoucher.supplier_id == Supplier.id))
+        .outerjoin(Supplier, (PaymentVoucher.party_type.in_(["Vendor", "Supplier"])) & (PaymentVoucher.supplier_id == Supplier.id))
         .outerjoin(Contractor, (PaymentVoucher.party_type == "Contractor") & (PaymentVoucher.contractor_id == Contractor.id))
         .order_by(PaymentVoucher.created_at.desc())
     )
