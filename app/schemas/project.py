@@ -850,9 +850,107 @@ class DSRBase(BaseSchema):
 # ===================== CREATE =====================
 
 
+class DSRSafetyCheckItem(BaseSchema):
+    item: str
+    status: bool = False
+    remarks: Optional[str] = None
+    source: Optional[str] = None
+
+
+class DSRWorkPlanItemIn(BaseSchema):
+    activity_name: str
+    location: Optional[str] = None
+    target_quantity: Decimal = Decimal("0.00")
+    unit: Optional[str] = None
+    responsible_person_id: Optional[int] = None
+    responsible_person_name: Optional[str] = None
+
+    @field_validator("activity_name")
+    @classmethod
+    def validate_activity_name(cls, v):
+        if not v or not v.strip():
+            raise ValueError("Activity name cannot be empty")
+        return v.strip()
+
+    @field_validator("target_quantity")
+    @classmethod
+    def validate_target_quantity(cls, v):
+        if v < 0:
+            raise ValueError("Target quantity cannot be negative")
+        return v
+
+
+class DSRWorkPlanItemOut(BaseSchema):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    dsr_id: int
+    activity_name: str
+    location: Optional[str] = None
+    target_quantity: Decimal
+    unit: Optional[str] = None
+    responsible_person_id: Optional[int] = None
+    responsible_person_name: Optional[str] = None
+
+
+class DSRLabourPlanIn(BaseSchema):
+    labour_type_id: Optional[int] = None
+    labour_category: str
+    required_count: int = Field(ge=0)
+    present_count: Optional[int] = Field(default=None, ge=0)
+    remarks: Optional[str] = None
+
+    @field_validator("labour_category")
+    @classmethod
+    def validate_labour_category(cls, v):
+        if not v or not v.strip():
+            raise ValueError("Labour category cannot be empty")
+        return v.strip()
+
+
+class DSRLabourPlanOut(BaseSchema):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    dsr_id: int
+    labour_type_id: Optional[int] = None
+    labour_category: str
+    required_count: int
+    present_count: Optional[int] = None
+    remarks: Optional[str] = None
+
+
+class DSRActionRequest(BaseSchema):
+    remarks: Optional[str] = None
+
+
 class DSRCreate(DSRBase):
     latitude: Optional[float] = None
     longitude: Optional[float] = None
+
+    # Section 1 enhancements (Depends()-friendly scalars)
+    site_engineer_id: Optional[int] = None
+    project_manager_id: Optional[int] = None
+    working_hours: Optional[Decimal] = None
+    shift: Optional[str] = None
+
+    # Section 8 & 9 & 4 JSON strings (for multipart/Depends() compatibility)
+    safety_checklist_json: Optional[str] = None
+    tomorrow_plans_json: Optional[str] = None
+    labour_plans_json: Optional[str] = None
+
+    # Section H structured remarks
+    today_work_summary: Optional[str] = None
+    pending_work_details: Optional[str] = None
+    reasons_for_delay: Optional[str] = None
+    additional_material_required: Optional[str] = None
+    additional_labour_required: Optional[str] = None
+    tomorrow_priority_work: Optional[str] = None
+    client_pm_remarks: Optional[str] = None
+
+    @field_validator("working_hours")
+    def validate_working_hours(cls, v):
+        if v is not None and v < 0:
+            raise ValueError("Working hours cannot be negative")
+        return v
 
     @field_validator("latitude")
     def validate_lat(cls, v):
@@ -892,6 +990,32 @@ class DSRUpdate(BaseSchema):
 
     latitude: Optional[float] = None
     longitude: Optional[float] = None
+
+    # Section 1
+    site_engineer_id: Optional[int] = None
+    project_manager_id: Optional[int] = None
+    working_hours: Optional[Decimal] = None
+    shift: Optional[str] = None
+
+    # Sections 4, 8, 9 structured updates
+    safety_checklist: Optional[List[DSRSafetyCheckItem]] = None
+    tomorrow_plans: Optional[List[DSRWorkPlanItemIn]] = None
+    labour_plans: Optional[List[DSRLabourPlanIn]] = None
+
+    # Section H
+    today_work_summary: Optional[str] = None
+    pending_work_details: Optional[str] = None
+    reasons_for_delay: Optional[str] = None
+    additional_material_required: Optional[str] = None
+    additional_labour_required: Optional[str] = None
+    tomorrow_priority_work: Optional[str] = None
+    client_pm_remarks: Optional[str] = None
+
+    @field_validator("working_hours")
+    def validate_update_working_hours(cls, v):
+        if v is not None and v < 0:
+            raise ValueError("Working hours cannot be negative")
+        return v
 
     @field_validator("work_done")
     def validate_update_work_done(cls, v):
@@ -949,7 +1073,42 @@ class DSROut(DSRBase):
     skilled_labour: int = 0
     unskilled_labour: int = 0
 
-    photos: list[DSRPhotoOut] = []
+    # Section 1
+    site_engineer_id: Optional[int] = None
+    site_engineer_name: Optional[str] = None
+    project_manager_id: Optional[int] = None
+    project_manager_name: Optional[str] = None
+    working_hours: Optional[Decimal] = None
+    shift: Optional[str] = None
+
+    # Section 8 & H
+    safety_checklist: Optional[List[Any]] = None
+    today_work_summary: Optional[str] = None
+    pending_work_details: Optional[str] = None
+    reasons_for_delay: Optional[str] = None
+    additional_material_required: Optional[str] = None
+    additional_labour_required: Optional[str] = None
+    tomorrow_priority_work: Optional[str] = None
+    client_pm_remarks: Optional[str] = None
+
+    # Section 10: 3-Tier Verification
+    checked_by_id: Optional[int] = None
+    checked_by_name: Optional[str] = None
+    checked_at: Optional[datetime] = None
+    checked_remarks: Optional[str] = None
+    approved_by_id: Optional[int] = None
+    approved_by_name: Optional[str] = None
+    approved_at: Optional[datetime] = None
+    approved_remarks: Optional[str] = None
+    rejected_by_id: Optional[int] = None
+    rejected_by_name: Optional[str] = None
+    rejected_at: Optional[datetime] = None
+    rejection_remarks: Optional[str] = None
+
+    tomorrow_plans: List[DSRWorkPlanItemOut] = []
+    labour_plans: List[DSRLabourPlanOut] = []
+
+    photos: list[Union[DSRPhotoOut, str]] = []
 
     class Config:
         from_attributes = True
@@ -1141,12 +1300,18 @@ class ChecklistLogCreate(BaseSchema):
     checklist_id: int
     status: ChecklistStatus
     remarks: Optional[str] = None
+    checklist_item_id: Optional[int] = None
+    log_date: Optional[dt_date] = None
+    item_statuses: Optional[List[DSRSafetyCheckItem]] = None
 
 
 class ChecklistLogOut(BaseModel):
     id: int
     project_id: Optional[int]
     checklist_id: Optional[int]
+    checklist_item_id: Optional[int] = None
+    log_date: Optional[dt_date] = None
+    item_statuses: Optional[List[Any]] = None
     status: Optional[str]
     remarks: Optional[str]
 
@@ -1404,6 +1569,8 @@ class WorkActivityCreate(BaseSchema):
         gt=0,
     )
 
+    location: Optional[str] = None
+
     start_date: date
 
     end_date: date
@@ -1445,6 +1612,8 @@ class WorkActivityUpdate(BaseSchema):
         gt=0,
     )
 
+    location: Optional[str] = None
+
     start_date: Optional[date] = None
 
     end_date: Optional[date] = None
@@ -1485,6 +1654,7 @@ class WorkActivityResponse(BaseSchema):
     boq_item_id: Optional[int] = None
     work_order_id: Optional[int] = None
     activity_name: str
+    location: Optional[str] = None
     discipline: Optional[str] = None
     planned_quantity: Decimal
     total_completed: Decimal
@@ -1664,6 +1834,7 @@ class ActivityProgressSummary(BaseSchema):
 
     id: int
     activity_name: str
+    location: Optional[str] = None
     discipline: Optional[str] = None
     planned_quantity: Decimal
     completed_quantity: Decimal

@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums import (
     PRIORITY_MAP,
     REVERSE_PRIORITY_MAP,
+    AttendanceStatus,
     DocumentStatus,
     LabourStatus,
     MilestoneStatus,
@@ -32,7 +33,7 @@ from app.db.session import get_db_session
 from sqlalchemy.orm import selectinload
 import traceback
 from app.models.approval import Approval
-from app.models.labour import Labour
+from app.models.labour import Labour, LabourAttendance
 from app.models.user import UserAttendance, ActivityLog
 from app.middlewares.rate_limiter import default_rate_limiter_dependency
 from fastapi import APIRouter, Depends, Query, Request, Form, status, HTTPException
@@ -318,6 +319,137 @@ async def _get_scoped_issue(
     return issue
 
 
+def _dsr_load_options():
+    return (
+        selectinload(m.DailySiteReport.contractor),
+        selectinload(m.DailySiteReport.created_by),
+        selectinload(m.DailySiteReport.site_engineer),
+        selectinload(m.DailySiteReport.project_manager),
+        selectinload(m.DailySiteReport.checked_by),
+        selectinload(m.DailySiteReport.approved_by),
+        selectinload(m.DailySiteReport.rejected_by),
+        selectinload(m.DailySiteReport.tomorrow_plans).selectinload(
+            m.DSRWorkPlanItem.responsible_person
+        ),
+        selectinload(m.DailySiteReport.labour_plans),
+    )
+
+
+def _serialize_dsr(obj: m.DailySiteReport) -> s.DSROut:
+    from app.services.dpr_service import serialize_dsr_out
+
+    return serialize_dsr_out(obj)
+
+
+def _parse_optional_dsr_json(raw: Optional[str], model_cls, field_name: str):
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list):
+            raise ValueError("Expected JSON array")
+        return [model_cls.model_validate(item) for item in parsed]
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid {field_name} JSON payload: {exc}"
+        )
+
+
+async def _validate_dsr_references(
+    db: AsyncSession,
+    company_id: Optional[int],
+    *,
+    site_engineer_id: Optional[int] = None,
+    project_manager_id: Optional[int] = None,
+    tomorrow_plans=None,
+    labour_plans=None,
+) -> None:
+    user_ids = {
+        uid
+        for uid in [site_engineer_id, project_manager_id]
+        + [p.responsible_person_id for p in (tomorrow_plans or []) if p.responsible_person_id]
+        if uid is not None
+    }
+    if user_ids:
+        u_stmt = select(User.id).where(User.id.in_(user_ids), User.is_deleted == False)  # noqa: E712
+        if company_id is not None:
+            u_stmt = u_stmt.where(User.company_id == company_id)
+        found_users = set((await db.scalars(u_stmt)).all())
+        missing = user_ids - found_users
+        if missing:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Referenced user(s) not found in company: {sorted(missing)}",
+            )
+
+    lt_ids = {
+        lp.labour_type_id
+        for lp in (labour_plans or [])
+        if lp.labour_type_id is not None
+    }
+    if lt_ids:
+        lt_stmt = select(LabourType.id).where(LabourType.id.in_(lt_ids))
+        if company_id is not None:
+            lt_stmt = lt_stmt.where(
+                or_(LabourType.company_id == company_id, LabourType.company_id.is_(None))
+            )
+        found_lts = set((await db.scalars(lt_stmt)).all())
+        missing_lts = lt_ids - found_lts
+        if missing_lts:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Referenced labour_type(s) not found: {sorted(missing_lts)}",
+            )
+
+
+async def _sync_dsr_children(
+    db: AsyncSession,
+    dsr: m.DailySiteReport,
+    *,
+    tomorrow_plans=None,
+    labour_plans=None,
+    safety_checklist=None,
+) -> None:
+    if safety_checklist is not None:
+        dsr.safety_checklist = [
+            item.model_dump() if hasattr(item, "model_dump") else dict(item)
+            for item in safety_checklist
+        ]
+
+    if tomorrow_plans is not None:
+        await db.execute(
+            delete(m.DSRWorkPlanItem).where(m.DSRWorkPlanItem.dsr_id == dsr.id)
+        )
+        for item in tomorrow_plans:
+            db.add(
+                m.DSRWorkPlanItem(
+                    dsr_id=dsr.id,
+                    activity_name=item.activity_name,
+                    location=item.location,
+                    target_quantity=item.target_quantity,
+                    unit=item.unit,
+                    responsible_person_id=item.responsible_person_id,
+                    responsible_person_name=item.responsible_person_name,
+                )
+            )
+
+    if labour_plans is not None:
+        await db.execute(
+            delete(m.DSRLabourPlan).where(m.DSRLabourPlan.dsr_id == dsr.id)
+        )
+        for item in labour_plans:
+            db.add(
+                m.DSRLabourPlan(
+                    dsr_id=dsr.id,
+                    labour_type_id=item.labour_type_id,
+                    labour_category=item.labour_category,
+                    required_count=item.required_count,
+                    present_count=item.present_count,
+                    remarks=item.remarks,
+                )
+            )
+
+
 async def _get_scoped_dsr(
     db: AsyncSession,
     dsr_id: int,
@@ -335,10 +467,7 @@ async def _get_scoped_dsr(
     if getattr(current_user, "is_super_admin", False) is not True:
         query = query.where(m.Project.company_id == current_user.company_id)
     if load_relations:
-        query = query.options(
-            selectinload(m.DailySiteReport.contractor),
-            selectinload(m.DailySiteReport.created_by),
-        )
+        query = query.options(*_dsr_load_options())
     if for_update:
         query = query.with_for_update()
     dsr = await db.scalar(query)
@@ -4926,7 +5055,53 @@ async def create_dsr(
 
     total_labour = skilled + unskilled
 
+    if total_labour == 0:
+        att_res = await db.execute(
+            select(
+                LabourType.skill_category,
+                func.count(func.distinct(LabourAttendance.labour_id)),
+            )
+            .join(Labour, Labour.id == LabourAttendance.labour_id)
+            .outerjoin(LabourType, Labour.labour_type_id == LabourType.id)
+            .where(
+                LabourAttendance.project_id == payload.project_id,
+                LabourAttendance.attendance_date == payload.report_date,
+                LabourAttendance.status.in_(
+                    [AttendanceStatus.PRESENT, AttendanceStatus.HALF_DAY]
+                ),
+            )
+            .group_by(LabourType.skill_category)
+        )
+        for skill_category, count in att_res.all():
+            if skill_category == SkillType.SKILLED:
+                skilled += int(count or 0)
+            else:
+                unskilled += int(count or 0)
+        total_labour = skilled + unskilled
+
+    parsed_safety = _parse_optional_dsr_json(
+        payload.safety_checklist_json, s.DSRSafetyCheckItem, "safety_checklist_json"
+    )
+    parsed_tomorrow = _parse_optional_dsr_json(
+        payload.tomorrow_plans_json, s.DSRWorkPlanItemIn, "tomorrow_plans_json"
+    )
+    parsed_labour_plans = _parse_optional_dsr_json(
+        payload.labour_plans_json, s.DSRLabourPlanIn, "labour_plans_json"
+    )
+
+    await _validate_dsr_references(
+        db,
+        project.company_id,
+        site_engineer_id=payload.site_engineer_id,
+        project_manager_id=payload.project_manager_id,
+        tomorrow_plans=parsed_tomorrow,
+        labour_plans=parsed_labour_plans,
+    )
+
     data = payload.model_dump()
+    for _helper_key in ("safety_checklist_json", "tomorrow_plans_json", "labour_plans_json"):
+        data.pop(_helper_key, None)
+
     data["created_by_id"] = current_user.id
     data["total_labour"] = total_labour
     data["skilled_labour"] = skilled
@@ -4946,6 +5121,14 @@ async def create_dsr(
             continue
     else:
         raise Exception("Failed to generate unique DSR ID")
+
+    await _sync_dsr_children(
+        db,
+        obj,
+        tomorrow_plans=parsed_tomorrow,
+        labour_plans=parsed_labour_plans,
+        safety_checklist=parsed_safety,
+    )
 
     # Handle Photos
     if photos and photos.filename:
@@ -4982,10 +5165,7 @@ async def create_dsr(
 
         result = await db.execute(
             select(m.DailySiteReport)
-            .options(
-                selectinload(m.DailySiteReport.contractor),
-                selectinload(m.DailySiteReport.created_by),
-            )
+            .options(*_dsr_load_options())
             .where(m.DailySiteReport.id == obj.id)
         )
         obj = result.scalar_one()
@@ -4996,11 +5176,7 @@ async def create_dsr(
         logger.exception("DSR creation failed")
         raise
 
-    dsr_out = s.DSROut.model_validate(obj)
-    if obj.contractor:
-        dsr_out.contractor_name = obj.contractor.name
-    if obj.created_by:
-        dsr_out.created_by_name = obj.created_by.full_name
+    dsr_out = _serialize_dsr(obj)
 
     base_url = str(request.base_url).rstrip("/")
     result_photos = await db.execute(
@@ -5034,10 +5210,7 @@ async def get_project_dsr(
 
     query = (
         select(m.DailySiteReport)
-        .options(
-            selectinload(m.DailySiteReport.contractor),
-            selectinload(m.DailySiteReport.created_by),
-        )
+        .options(*_dsr_load_options())
         .where(m.DailySiteReport.project_id == project_id)
         .order_by(m.DailySiteReport.report_date.desc())
         .limit(limit)
@@ -5053,14 +5226,7 @@ async def get_project_dsr(
     total = await db.scalar(count_query)
     rows = (await db.execute(query)).scalars().all()
 
-    items = []
-    for row in rows:
-        dsr = s.DSROut.model_validate(row, from_attributes=True)
-        if row.contractor:
-            dsr.contractor_name = row.contractor.name
-        if row.created_by:
-            dsr.created_by_name = row.created_by.full_name
-        items.append(dsr.model_dump())
+    items = [_serialize_dsr(row).model_dump(mode="json") for row in rows]
 
     meta = PaginationMeta(
         total=int(total or 0),
@@ -5097,15 +5263,26 @@ async def get_dsr(
         return s.DSROut.model_validate(cached)
 
     obj = await _get_scoped_dsr(db, id, current_user, load_relations=True)
-    dsr_out = s.DSROut.model_validate(obj, from_attributes=True)
+    dsr_out = _serialize_dsr(obj)
 
-    if obj.contractor:
-        dsr_out.contractor_name = obj.contractor.name
-    if obj.created_by:
-        dsr_out.created_by_name = obj.created_by.full_name
-
-    await cache_set_json(redis, cache_key, dsr_out.model_dump())
+    await cache_set_json(redis, cache_key, dsr_out.model_dump(mode="json"))
     return dsr_out
+
+
+@dsr_router.get("/{id}/full")
+async def get_dsr_full(
+    id: int,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(require_permission("dsr.view")),
+):
+    """Returns full automated DPR Sections 1-11 (A-H) for a saved DSR."""
+    from app.services.dpr_service import build_full_dpr_payload
+
+    obj = await _get_scoped_dsr(db, id, current_user, load_relations=True)
+    payload = await build_full_dpr_payload(db, obj.project_id, obj.report_date, dsr_id=obj.id)
+    if payload.get("dsr") is not None:
+        payload["dsr"] = _serialize_dsr(payload["dsr"]).model_dump()
+    return payload
 
 
 # =========================
@@ -5147,28 +5324,47 @@ async def update_dsr(
             raise BadRequestError("DSR already exists for this date")
 
     update_data = payload.model_dump(exclude_unset=True)
+    tomorrow_plans = payload.tomorrow_plans if "tomorrow_plans" in update_data else None
+    labour_plans = payload.labour_plans if "labour_plans" in update_data else None
+    safety_checklist = payload.safety_checklist if "safety_checklist" in update_data else None
+    for nested_key in ("tomorrow_plans", "labour_plans", "safety_checklist"):
+        update_data.pop(nested_key, None)
+
+    project_obj = await db.get(m.Project, obj.project_id)
+    await _validate_dsr_references(
+        db,
+        project_obj.company_id if project_obj else current_user.company_id,
+        site_engineer_id=update_data.get("site_engineer_id"),
+        project_manager_id=update_data.get("project_manager_id"),
+        tomorrow_plans=tomorrow_plans,
+        labour_plans=labour_plans,
+    )
+
     for k, v in update_data.items():
         if k not in ["project_id", "created_by_id"]:
             setattr(obj, k, v)
 
+    await _sync_dsr_children(
+        db,
+        obj,
+        tomorrow_plans=tomorrow_plans,
+        labour_plans=labour_plans,
+        safety_checklist=safety_checklist,
+    )
+
     try:
         await db.flush()
+        await db.refresh(obj)
+        obj = await _get_scoped_dsr(db, id, current_user, load_relations=True)
     except Exception:
         await db.rollback()
         logger.exception(f"DSR update failed id={id}")
         raise
 
-    await db.refresh(obj)
     await bump_cache_version(redis, "cache_version:dsr")
     await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
-    dsr_out = s.DSROut.model_validate(obj, from_attributes=True)
-    if obj.contractor:
-        dsr_out.contractor_name = obj.contractor.name
-    if obj.created_by:
-        dsr_out.created_by_name = obj.created_by.full_name
-
-    return dsr_out
+    return _serialize_dsr(obj)
 
 
 @dsr_router.get("/project/{project_id}/map")
@@ -5430,6 +5626,38 @@ async def export_dsr_excel(
     )
 
 
+async def _finalize_dsr_transition(
+    db: AsyncSession,
+    obj: m.DailySiteReport,
+    current_user: User,
+    redis,
+    action: str,
+    activity_msg: str,
+) -> None:
+    db.add(
+        ActivityLog(
+            action=action,
+            entity="project",
+            entity_id=obj.project_id,
+            performed_by=current_user.id,
+            details={"message": activity_msg},
+        )
+    )
+    try:
+        await db.commit()
+        await db.refresh(obj)
+    except Exception:
+        await db.rollback()
+        raise
+
+    if redis:
+        try:
+            await bump_cache_version(redis, "cache_version:dsr")
+            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed to bump DSR cache version: {exc}")
+
+
 @dsr_router.put("/{id}/submit")
 async def submit_dsr(
     id: int,
@@ -5442,108 +5670,120 @@ async def submit_dsr(
         raise ValidationError("Only draft DSR can be submitted")
 
     obj.status = "Submitted"
-    db.add(
-        ActivityLog(
-            action="SUBMIT_DSR",
-            entity="project",
-            entity_id=obj.project_id,
-            performed_by=current_user.id,
-            details={"message": f"Daily Site Report submitted for {obj.report_date}"},
-        )
+    await _finalize_dsr_transition(
+        db,
+        obj,
+        current_user,
+        redis,
+        "SUBMIT_DSR",
+        f"Daily Site Report submitted for {obj.report_date}",
     )
-    try:
-        await db.commit()
-        await db.refresh(obj)
-    except Exception:
-        await db.rollback()
-        raise
-
-    if redis:
-        try:
-            await bump_cache_version(redis, "cache_version:dsr")
-            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
-        except Exception as exc:
-            logger.warning(f"Failed to bump DSR cache version: {exc}")
-
     return {"message": "DSR submitted successfully"}
+
+
+@dsr_router.put("/{id}/check")
+async def check_dsr(
+    id: int,
+    payload: Optional[s.DSRActionRequest] = Body(None),
+    current_user: User = Depends(require_permission("dsr.approve")),
+    db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
+):
+    """Section 10 PM verification step: Submitted -> Checked."""
+    obj = await _get_scoped_dsr(db, id, current_user, for_update=True)
+    if obj.status != "Submitted":
+        raise ValidationError("DSR must be submitted before checking")
+
+    if (
+        obj.created_by_id == current_user.id
+        and getattr(current_user, "is_super_admin", False) is not True
+    ):
+        raise HTTPException(status_code=400, detail="Cannot check your own DSR")
+
+    obj.status = "Checked"
+    obj.checked_by_id = current_user.id
+    obj.checked_at = datetime.utcnow()
+    if payload and payload.remarks is not None:
+        obj.checked_remarks = payload.remarks
+
+    await _finalize_dsr_transition(
+        db,
+        obj,
+        current_user,
+        redis,
+        "CHECK_DSR",
+        f"Daily Site Report checked for {obj.report_date}",
+    )
+    return {"message": "DSR checked successfully"}
 
 
 @dsr_router.put("/{id}/approve")
 async def approve_dsr(
     id: int,
+    payload: Optional[s.DSRActionRequest] = Body(None),
     current_user: User = Depends(require_permission("dsr.approve")),
     db: AsyncSession = Depends(get_db_session),
     redis=Depends(get_request_redis),
 ):
     obj = await _get_scoped_dsr(db, id, current_user, for_update=True)
-    if obj.status != "Submitted":
+    if obj.status not in ("Submitted", "Checked"):
         raise ValidationError("DSR must be submitted before approval")
 
-    if obj.created_by_id == current_user.id and getattr(current_user, "is_super_admin", False) is not True:
+    if (
+        obj.created_by_id == current_user.id
+        and getattr(current_user, "is_super_admin", False) is not True
+    ):
         raise HTTPException(status_code=400, detail="Cannot approve your own DSR")
 
     obj.status = "Approved"
-    db.add(
-        ActivityLog(
-            action="APPROVE_DSR",
-            entity="project",
-            entity_id=obj.project_id,
-            performed_by=current_user.id,
-            details={"message": f"Daily Site Report approved for {obj.report_date}"},
-        )
+    obj.approved_by_id = current_user.id
+    obj.approved_at = datetime.utcnow()
+    if payload and payload.remarks is not None:
+        obj.approved_remarks = payload.remarks
+
+    await _finalize_dsr_transition(
+        db,
+        obj,
+        current_user,
+        redis,
+        "APPROVE_DSR",
+        f"Daily Site Report approved for {obj.report_date}",
     )
-    try:
-        await db.commit()
-        await db.refresh(obj)
-    except Exception:
-        await db.rollback()
-        raise
-
-    if redis:
-        try:
-            await bump_cache_version(redis, "cache_version:dsr")
-            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
-        except Exception as exc:
-            logger.warning(f"Failed to bump DSR cache version: {exc}")
-
     return {"message": "DSR approved successfully"}
 
 
 @dsr_router.put("/{id}/reject")
 async def reject_dsr(
     id: int,
+    payload: Optional[s.DSRActionRequest] = Body(None),
     current_user: User = Depends(require_permission("dsr.approve")),
     db: AsyncSession = Depends(get_db_session),
     redis=Depends(get_request_redis),
 ):
     obj = await _get_scoped_dsr(db, id, current_user, for_update=True)
-    if obj.status != "Submitted":
-        raise ValidationError("Only submitted DSR can be rejected")
+    if obj.status not in ("Submitted", "Checked"):
+        raise ValidationError("Only submitted or checked DSR can be rejected")
 
     obj.status = "Draft"
-    db.add(
-        ActivityLog(
-            action="REJECT_DSR",
-            entity="project",
-            entity_id=obj.project_id,
-            performed_by=current_user.id,
-            details={"message": f"Daily Site Report rejected for {obj.report_date}"},
-        )
+    obj.checked_by_id = None
+    obj.checked_at = None
+    obj.checked_remarks = None
+    obj.approved_by_id = None
+    obj.approved_at = None
+    obj.approved_remarks = None
+    obj.rejected_by_id = current_user.id
+    obj.rejected_at = datetime.utcnow()
+    if payload and payload.remarks is not None:
+        obj.rejection_remarks = payload.remarks
+
+    await _finalize_dsr_transition(
+        db,
+        obj,
+        current_user,
+        redis,
+        "REJECT_DSR",
+        f"Daily Site Report rejected for {obj.report_date}",
     )
-    try:
-        await db.commit()
-        await db.refresh(obj)
-    except Exception:
-        await db.rollback()
-        raise
-
-    if redis:
-        try:
-            await bump_cache_version(redis, "cache_version:dsr")
-            await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
-        except Exception as exc:
-            logger.warning(f"Failed to bump DSR cache version: {exc}")
-
     return {"message": "DSR rejected and moved to draft"}
 
 
@@ -6251,6 +6491,7 @@ async def create_activity(
             boq_item_id=data.boq_item_id,
             work_order_id=data.work_order_id,
             activity_name=boq.item_name,
+            location=data.location,
             discipline=boq.category,
             planned_quantity=boq.quantity,
             unit=boq.unit,
@@ -9062,6 +9303,7 @@ checklist_router = APIRouter(prefix="/checklists", tags=["Checklist"])
 @checklist_router.get("/logs", response_model=PaginatedResponse[s.ChecklistLogOut])
 async def list_logs(
     project_id: Optional[int] = None,
+    log_date: Optional[date] = None,
     limit: int = 20,
     offset: int = 0,
     current_user: User = Depends(require_permission("checklists.view")),
@@ -9084,6 +9326,9 @@ async def list_logs(
             return PaginatedResponse(items=[], meta=PaginationMeta(total=0, limit=limit, offset=offset))
         else:
             return PaginatedResponse(items=[], meta=PaginationMeta(total=0, limit=limit, offset=offset))
+
+    if log_date is not None:
+        query = query.where(m.ChecklistLog.log_date == log_date)
 
     count = await db.scalar(select(func.count()).select_from(query.subquery()))
     rows = (await db.execute(query.limit(limit).offset(offset))).scalars().all()
@@ -9352,6 +9597,9 @@ async def execute_checklist(
     log = m.ChecklistLog(
         checklist_id=id,
         project_id=data.project_id,
+        checklist_item_id=data.checklist_item_id,
+        log_date=data.log_date or date.today(),
+        item_statuses=[i.model_dump() for i in data.item_statuses] if data.item_statuses else None,
         remarks=data.remarks,
         status=data.status,
         executed_by=current_user.id,

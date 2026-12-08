@@ -566,11 +566,30 @@ class DailySiteReport(Base, TimestampMixin):
         index=True,
     )
 
-    created_by: Mapped[Optional["User"]] = relationship("User")
+    created_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[created_by_id])
+
+    site_engineer_id: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    site_engineer: Mapped[Optional["User"]] = relationship("User", foreign_keys=[site_engineer_id])
+
+    project_manager_id: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    project_manager: Mapped[Optional["User"]] = relationship("User", foreign_keys=[project_manager_id])
 
     report_date: Mapped[date] = mapped_column(Date, index=True)
 
     site_location: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+
+    working_hours: Mapped[Optional[Decimal]] = mapped_column(DECIMAL(5, 2), nullable=True)
+    shift: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
 
     weather: Mapped[Optional[WeatherType]] = mapped_column(
         SAEnum(WeatherType), nullable=True
@@ -600,8 +619,49 @@ class DailySiteReport(Base, TimestampMixin):
 
     issues: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     safety_observations: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    safety_checklist: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
 
     remarks: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    # Section H: Structured Site Engineer Final Remarks
+    today_work_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    pending_work_details: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    reasons_for_delay: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    additional_material_required: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    additional_labour_required: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    tomorrow_priority_work: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    client_pm_remarks: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    # Section 10: 3-Tier Approval & Verification
+    checked_by_id: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    checked_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[checked_by_id])
+    checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    checked_remarks: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    approved_by_id: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    approved_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[approved_by_id])
+    approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    approved_remarks: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    rejected_by_id: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    rejected_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[rejected_by_id])
+    rejected_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    rejection_remarks: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     latitude: Mapped[Optional[float]] = mapped_column(Float, index=True, nullable=True)
     longitude: Mapped[Optional[float]] = mapped_column(Float, index=True, nullable=True)
@@ -614,6 +674,20 @@ class DailySiteReport(Base, TimestampMixin):
 
     labours: Mapped[list["DSRLabour"]] = relationship(
         "DSRLabour", back_populates="dsr", cascade="all, delete-orphan"
+    )
+
+    tomorrow_plans: Mapped[list["DSRWorkPlanItem"]] = relationship(
+        "DSRWorkPlanItem",
+        back_populates="dsr",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+
+    labour_plans: Mapped[list["DSRLabourPlan"]] = relationship(
+        "DSRLabourPlan",
+        back_populates="dsr",
+        cascade="all, delete-orphan",
+        lazy="selectin",
     )
 
     qc_records = relationship("QCRecord", back_populates="dsr")
@@ -680,6 +754,60 @@ class DSRLabour(Base):
         CheckConstraint("working_hours >= 0"),
         CheckConstraint("overtime_hours >= 0"),
     )
+
+
+# ===================== DSR STRUCTURED CHILDREN =====================
+
+
+class DSRWorkPlanItem(Base, TimestampMixin):
+    __tablename__ = "dsr_work_plans"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    dsr_id: Mapped[int] = mapped_column(
+        ForeignKey("daily_site_reports.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    activity_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    location: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    target_quantity: Mapped[Decimal] = mapped_column(
+        DECIMAL(18, 2), default=Decimal("0.00"), nullable=False
+    )
+    unit: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    responsible_person_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    responsible_person_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+
+    dsr: Mapped["DailySiteReport"] = relationship(
+        "DailySiteReport", back_populates="tomorrow_plans"
+    )
+    responsible_person: Mapped[Optional["User"]] = relationship(
+        "User", foreign_keys=[responsible_person_id]
+    )
+
+
+class DSRLabourPlan(Base, TimestampMixin):
+    __tablename__ = "dsr_labour_plans"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    dsr_id: Mapped[int] = mapped_column(
+        ForeignKey("daily_site_reports.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    labour_type_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("labour_types.id", ondelete="SET NULL"), nullable=True
+    )
+    labour_category: Mapped[str] = mapped_column(String(100), nullable=False)
+    required_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    present_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    remarks: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+
+    dsr: Mapped["DailySiteReport"] = relationship(
+        "DailySiteReport", back_populates="labour_plans"
+    )
+    labour_type = relationship("LabourType")
 
 
 # ===================== ISSUE =====================
@@ -871,6 +999,11 @@ class ChecklistLog(Base):
 
     project_id = Column(Integer)
     checklist_id = Column(Integer, ForeignKey("checklists.id"))
+    checklist_item_id = Column(
+        Integer, ForeignKey("checklist_items.id", ondelete="SET NULL"), nullable=True
+    )
+    log_date = Column(Date, nullable=True, index=True)
+    item_statuses = Column(JSON, nullable=True)
 
     status = Column(SAEnum(ChecklistStatus), nullable=False)
     remarks = Column(Text)
@@ -1195,6 +1328,11 @@ class WorkActivity(Base, TimestampMixin):
     activity_name = Column(
         String(255),
         nullable=False,
+    )
+
+    location = Column(
+        String(255),
+        nullable=True,
     )
 
     discipline = Column(

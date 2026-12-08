@@ -60,11 +60,18 @@ class PdfReportBuilder:
     """
 
     def __init__(
-        self, title: str, landscape_mode: bool = False, subtitle: Optional[str] = None
+        self,
+        title: str,
+        landscape_mode: bool = False,
+        subtitle: Optional[str] = None,
+        company_name: Optional[str] = None,
+        logo_path: Optional[str] = None,
     ):
         import io
 
         self.stream = io.BytesIO()
+        self.company_name = company_name
+        self.logo_path = logo_path
         pagesize = landscape(A4) if landscape_mode else A4
         self.doc = SimpleDocTemplate(
             self.stream,
@@ -124,10 +131,18 @@ class PdfReportBuilder:
 
     # ---------------------------------------------------------------
     def _add_header(self, title: str, subtitle: Optional[str]):
-        if os.path.exists(LOGO_PATH):
-            logo_img = Image(LOGO_PATH, width=2 * inch, height=0.75 * inch)
-        else:
-            logo_img = Paragraph("<b>INFRA PILOT</b>", self.title_style)
+        from xml.sax.saxutils import escape
+
+        resolved_logo = self.logo_path if (self.logo_path and os.path.exists(self.logo_path)) else LOGO_PATH
+        logo_img = None
+        if os.path.exists(resolved_logo):
+            try:
+                logo_img = Image(resolved_logo, width=2 * inch, height=0.75 * inch)
+            except Exception:
+                logo_img = None
+        if logo_img is None:
+            brand = escape(self.company_name or "INFRA PILOT")
+            logo_img = Paragraph(f"<b>{brand}</b>", self.title_style)
 
         title_para = Paragraph(f"<b>{title}</b>", self.title_style)
         header_data = [[logo_img, title_para]]
@@ -2170,6 +2185,34 @@ async def export_profit_loss_pdf(
 # ===================== DAILY REPORT =====================
 
 
+def _escape_pdf_text(val, max_len: int = 800) -> str:
+    from xml.sax.saxutils import escape
+
+    if val is None or val == "":
+        return "-"
+    s = str(val)
+    if max_len and len(s) > max_len:
+        s = s[: max_len - 3] + "..."
+    return escape(s)
+
+
+def _plain_pdf_text(val, max_len: int = 200) -> str:
+    if val is None or val == "":
+        return "-"
+    s = str(val)
+    if max_len and len(s) > max_len:
+        s = s[: max_len - 3] + "..."
+    return s
+
+
+def _serialize_report_dsr(dsr_obj) -> Optional[dict]:
+    if dsr_obj is None:
+        return None
+    from app.services.dpr_service import serialize_dsr_out
+
+    return serialize_dsr_out(dsr_obj).model_dump()
+
+
 @router.get("/daily")
 async def daily_report(
     project_id: int,
@@ -2177,18 +2220,411 @@ async def daily_report(
     current_user: User = Depends(require_roles(REPORT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session),
 ):
-    await assert_project_access(db, project_id=project_id, current_user=current_user)
-    dsr = await db.scalar(
-        select(m.DailySiteReport).where(
-            m.DailySiteReport.project_id == project_id,
-            m.DailySiteReport.report_date == report_date,
-        )
-    )
+    from app.services.dpr_service import build_full_dpr_payload
 
-    return {"dsr": dsr}
+    await assert_project_access(db, project_id=project_id, current_user=current_user)
+    payload = await build_full_dpr_payload(db, project_id=project_id, report_date=report_date)
+    if not payload:
+        raise NotFoundError("Project not found")
+
+    payload["dsr"] = _serialize_report_dsr(payload.get("dsr"))
+    return payload
 
 
 # ===================== DAILY REPORT PDF =====================
+
+
+def _build_daily_pdf_document(payload: dict, report_date: date):
+    e = _escape_pdf_text
+    p = _plain_pdf_text
+    comp = payload.get("company") or {}
+    info = payload.get("project_info") or {}
+    wp = payload.get("work_progress") or {}
+    mat = payload.get("material_consumption") or {}
+    lab = payload.get("labour_attendance") or {}
+    mach = payload.get("machinery_equipment") or {}
+    exp = payload.get("daily_expenses") or {}
+    iss = payload.get("site_issues") or {}
+    chk = payload.get("safety_checklist") or {}
+    tmr = payload.get("tomorrow_planning") or {}
+    appv = payload.get("approval_verification") or {}
+    fin_sum = payload.get("final_summary") or {}
+
+    logo_path = None
+    raw_logo = comp.get("company_logo")
+    if isinstance(raw_logo, str) and raw_logo.strip():
+        candidate = raw_logo.lstrip("/")
+        if os.path.exists(candidate):
+            logo_path = candidate
+
+    b = PdfReportBuilder(
+        "DAILY PROGRESS REPORT (DPR)",
+        subtitle=f"Report Date: {report_date} | Project: {e(info.get('project_name'))}",
+        company_name=comp.get("company_name"),
+        logo_path=logo_path,
+    )
+    w = b.usable_width
+
+    # 1. Project Basic Information (add_info_table renders plain str cells, not XML Paragraphs)
+    b.add_info_table(
+        [
+            ("Project Name", p(info.get("project_name")), "Project ID", p(info.get("project_id"))),
+            ("Client Name", p(info.get("client_name")), "Contractor Name", p(info.get("contractor_name"))),
+            ("Site Location", p(info.get("site_location")), "DPR Number", p(info.get("dpr_number"))),
+            ("Report Date", p(info.get("report_date")), "Weather", p(info.get("weather"))),
+            ("Site Engineer", p(info.get("site_engineer")), "Project Manager", p(info.get("project_manager"))),
+            ("Working Hours", p(info.get("working_hours")), "Shift", p(info.get("shift"))),
+        ],
+        heading="Project Basic Information",
+    )
+
+    # 2. Daily Work Progress Report
+    wp_rows = [
+        [
+            i["sr_no"],
+            e(i["work_description"]),
+            e(i["location"]),
+            f"{i['planned_qty']:g}",
+            f"{i['completed_qty']:g}",
+            e(i["unit"]),
+            f"{i['progress_percentage']:.2f}%",
+        ]
+        for i in wp.get("items", [])
+    ]
+    b.add_section_table(
+        "Daily Work Progress Report",
+        ["Sr.", "Work Description", "Location", "Planned Qty", "Completed Qty", "Unit", "Progress"],
+        wp_rows,
+        col_widths=[w * 0.06, w * 0.28, w * 0.16, w * 0.13, w * 0.14, w * 0.10, w * 0.13],
+        empty_text=f"No structured work activities logged. Summary note: {e(info.get('work_done_note'))}",
+    )
+
+    # 3. Material Consumption Report
+    mat_rows = [
+        [
+            e(m_item["material"]),
+            f"{m_item['opening_stock']:g}",
+            f"{m_item['received']:g}",
+            f"{m_item['used']:g}",
+            f"{m_item['closing_stock']:g}",
+            e(m_item["unit"]),
+        ]
+        for m_item in mat.get("items", [])
+    ]
+    b.add_section_table(
+        "Material Consumption Report",
+        ["Material", "Opening Stock", "Received", "Used", "Closing Stock", "Unit"],
+        mat_rows,
+        col_widths=[w * 0.26, w * 0.16, w * 0.14, w * 0.14, w * 0.17, w * 0.13],
+        empty_text="No material stock records available.",
+    )
+
+    # 4. Labour Attendance Report
+    lab_sum = lab.get("summary") or {}
+    lab_rows = [
+        [
+            e(l_item["labour_category"]),
+            l_item["required"],
+            l_item["present"],
+            l_item["absent"],
+            f"{l_item['attendance_percentage']:.2f}%",
+        ]
+        for l_item in lab.get("items", [])
+    ]
+    lab_total = (
+        [
+            "Total",
+            lab_sum.get("total_required", 0),
+            lab_sum.get("total_present", 0),
+            lab_sum.get("total_absent", 0),
+            f"{lab_sum.get('attendance_percentage', 0.0):.2f}%",
+        ]
+        if lab_rows
+        else None
+    )
+    b.add_section_table(
+        "Labour Attendance Report",
+        ["Labour Category", "Required", "Present", "Absent", "Attendance"],
+        lab_rows,
+        col_widths=[w * 0.30, w * 0.17, w * 0.17, w * 0.17, w * 0.19],
+        empty_text=f"No category-wise attendance recorded. Total Labour: {lab_sum.get('total_present', 0)}",
+        total_row=lab_total,
+    )
+
+    # 5. Machinery & Equipment Report
+    mach_sum = mach.get("summary") or {}
+    mach_rows = [
+        [
+            e(eq_item["equipment"]),
+            eq_item["available"],
+            eq_item["working"],
+            eq_item["breakdown"],
+            f"{eq_item['hours']:g}",
+        ]
+        for eq_item in mach.get("items", [])
+    ]
+    mach_total = (
+        [
+            "Total",
+            mach_sum.get("total_equipment", 0),
+            mach_sum.get("working_equipment", 0),
+            mach_sum.get("breakdown_equipment", 0),
+            f"{mach_sum.get('total_hours', 0.0):g}",
+        ]
+        if mach_rows
+        else None
+    )
+    b.add_section_table(
+        "Machinery & Equipment Report",
+        ["Equipment", "Available", "Working", "Breakdown", "Hours"],
+        mach_rows,
+        col_widths=[w * 0.30, w * 0.17, w * 0.17, w * 0.18, w * 0.18],
+        empty_text="No machinery or equipment assigned to this project.",
+        total_row=mach_total,
+    )
+
+    # 6. Daily Expense Report
+    exp_rows = [
+        [
+            e(ex["expense_category"]),
+            e(ex["description"]),
+            f"Rs. {ex['amount']:,.2f}",
+        ]
+        for ex in exp.get("items", [])
+    ]
+    b.add_section_table(
+        "Daily Expense Report",
+        ["Expense Category", "Description", "Amount"],
+        exp_rows,
+        col_widths=[w * 0.30, w * 0.45, w * 0.25],
+        total_row=["Total Daily Expenses", "", f"Rs. {exp.get('total_daily_expenses', 0.0):,.2f}"],
+    )
+
+    # 7. Site Issues & Remarks
+    iss_rows = [
+        [
+            e(i["issue"]),
+            e(i["responsible_person"]),
+            e(i["priority"]),
+            e(i["status"]),
+        ]
+        for i in iss.get("items", [])
+    ]
+    b.add_section_table(
+        "Site Issues & Remarks",
+        ["Issue", "Responsible Person", "Priority", "Status"],
+        iss_rows,
+        col_widths=[w * 0.38, w * 0.26, w * 0.18, w * 0.18],
+        empty_text=f"No active issues. DSR Note: {e(iss.get('dsr_issues_note'))}",
+    )
+
+    # 8. Safety & Quality Checklist
+    chk_rows = [
+        [e(c["item"]), "[YES]" if c.get("status") else "[NO]"]
+        for c in chk.get("items", [])
+    ]
+    b.add_section_table(
+        "Safety & Quality Checklist",
+        ["Safety / Quality Check", "Status"],
+        chk_rows,
+        col_widths=[w * 0.78, w * 0.22],
+        empty_text="No safety checklist recorded.",
+    )
+
+    # 9. Tomorrow's Work Planning
+    tmr_rows = [
+        [
+            e(t["activity"]),
+            e(t["location"]),
+            f"{t['target_quantity']:g}",
+            e(t["unit"]),
+            e(t["responsible_person"]),
+        ]
+        for t in tmr.get("items", [])
+    ]
+    b.add_section_table(
+        "Tomorrow's Work Planning",
+        ["Activity", "Location", "Target Qty", "Unit", "Responsible Person"],
+        tmr_rows,
+        col_widths=[w * 0.28, w * 0.18, w * 0.14, w * 0.12, w * 0.28],
+        empty_text=f"Work Planned Note: {e(tmr.get('work_planned_text'))}",
+    )
+
+    # 10. Approval & Verification
+    prep = appv.get("prepared_by") or {}
+    chkd = appv.get("checked_by") or {}
+    aprv = appv.get("approved_by") or {}
+    appv_rows = [
+        [
+            f"Prepared By ({e(prep.get('role'))})",
+            e(prep.get("name")),
+            e(prep.get("date")),
+            "Submitted" if info.get("status") != "Draft" else "Draft",
+        ],
+        [
+            f"Checked By ({e(chkd.get('role'))})",
+            e(chkd.get("name")),
+            e(chkd.get("date")),
+            "Verified" if chkd.get("verified") else "Pending",
+        ],
+        [
+            f"Approved By ({e(aprv.get('role'))})",
+            e(aprv.get("name")),
+            e(aprv.get("date")),
+            "Approved" if aprv.get("approved") else "Pending",
+        ],
+    ]
+    b.add_section_table(
+        "Approval & Verification",
+        ["Stage", "Name", "Date", "Status"],
+        appv_rows,
+        col_widths=[w * 0.30, w * 0.30, w * 0.20, w * 0.20],
+    )
+
+    # 11. Final Calculation & Work Completion Summary (A - H)
+    b.add_summary_box(
+        "Final Calculation & Work Completion Summary",
+        [
+            "All calculations in the DPR are automated from project work activities, stock movements, attendance, equipment usage, and expense ledgers.",
+        ],
+    )
+
+    # A. Work Completed & Pending Summary + Dashboard
+    sec_a_rows = [
+        [
+            e(i["work_description"]),
+            f"{i['planned_qty']:g}",
+            f"{i['completed_qty']:g}",
+            f"{i['pending_qty']:g}",
+            f"{i['progress_percentage']:.2f}%",
+        ]
+        for i in fin_sum.get("work_completed_pending", [])
+    ]
+    b.add_section_table(
+        "A. Work Completed & Pending Summary",
+        ["Work", "Planned", "Completed", "Pending", "Progress"],
+        sec_a_rows,
+        col_widths=[w * 0.36, w * 0.16, w * 0.16, w * 0.16, w * 0.16],
+        empty_text="No activities found.",
+    )
+    dash = fin_sum.get("work_status_dashboard") or {}
+    b.add_summary_box(
+        "Work Status Dashboard (Summary)",
+        [
+            f"<b>Total Activities:</b> {dash.get('total_activities', 0)} | "
+            f"<b>Fully Completed:</b> {dash.get('fully_completed_activities', 0)} | "
+            f"<b>In Progress:</b> {dash.get('in_progress_activities', 0)} | "
+            f"<b>Not Started:</b> {dash.get('not_started_activities', 0)}",
+        ],
+    )
+
+    # B. Material Stock Summary
+    sec_b_rows = [
+        [
+            e(m_s["material"]),
+            f"{m_s['closing_stock']:g} {e(m_s['unit'])}",
+            e(m_s["stock_status"]),
+        ]
+        for m_s in fin_sum.get("material_stock_summary", [])
+    ]
+    b.add_section_table(
+        "B. Material Stock Summary",
+        ["Material", "Closing Stock", "Stock Status"],
+        sec_b_rows,
+        col_widths=[w * 0.40, w * 0.35, w * 0.25],
+        empty_text="No stock items.",
+    )
+
+    # C & D: Labour & Machinery Summary
+    b.add_summary_box(
+        "C. Labour Summary & D. Machinery Summary",
+        [
+            f"<b>Labour:</b> Required: {lab_sum.get('total_required', 0)} | "
+            f"Present: {lab_sum.get('total_present', 0)} | "
+            f"Absent: {lab_sum.get('total_absent', 0)} | "
+            f"Attendance: {lab_sum.get('attendance_percentage', 0.0):.2f}%",
+            f"<b>Machinery:</b> Total: {mach_sum.get('total_equipment', 0)} | "
+            f"Working: {mach_sum.get('working_equipment', 0)} | "
+            f"Breakdown: {mach_sum.get('breakdown_equipment', 0)} | "
+            f"Availability: {mach_sum.get('equipment_availability_percentage', 0.0):.2f}%",
+        ],
+    )
+
+    # E. Financial Calculation
+    f_calc = fin_sum.get("financial_calculation") or {}
+    fin_rows = [
+        ["Total Project Budget", f"Rs. {f_calc.get('total_project_budget', 0.0):,.2f}"],
+        ["Previous Total Expenses", f"Rs. {f_calc.get('previous_total_expenses', 0.0):,.2f}"],
+        ["Today's Total Expenses", f"Rs. {f_calc.get('today_total_expenses', 0.0):,.2f}"],
+        ["Cumulative Expenses", f"Rs. {f_calc.get('cumulative_expenses', 0.0):,.2f}"],
+        ["Remaining Budget", f"Rs. {f_calc.get('remaining_budget', 0.0):,.2f}"],
+        ["Material Cost", f"Rs. {f_calc.get('material_cost', 0.0):,.2f}"],
+        ["Labour Cost", f"Rs. {f_calc.get('labour_cost', 0.0):,.2f}"],
+        ["Machinery Cost", f"Rs. {f_calc.get('machinery_cost', 0.0):,.2f}"],
+    ]
+    b.add_section_table(
+        "E. Financial Calculation",
+        ["Particulars", "Amount"],
+        fin_rows,
+        col_widths=[w * 0.60, w * 0.40],
+    )
+
+    # F. Final Calculation Formulas
+    formula_rows = [[e(f["calculation"]), e(f["formula"])] for f in fin_sum.get("formulas", [])]
+    b.add_section_table(
+        "F. Final Calculation Formulas",
+        ["Calculation", "Formula"],
+        formula_rows,
+        col_widths=[w * 0.40, w * 0.60],
+    )
+
+    # G. Final Site Status & Remarks
+    fss = fin_sum.get("final_site_status") or {}
+    fss_rows = [
+        ["Total Activities", fss.get("total_activities", 0)],
+        ["Completed Activities", fss.get("completed_activities", 0)],
+        ["In Progress", fss.get("in_progress", 0)],
+        ["Not Started", fss.get("not_started", 0)],
+        ["Pending Work", e(fss.get("pending_work"))],
+        ["Material Issues", e(fss.get("material_issues"))],
+        ["Labour Issues", e(fss.get("labour_issues"))],
+        ["Machinery Issues", e(fss.get("machinery_issues"))],
+        ["Overall Site Status", e(fss.get("overall_site_status"))],
+    ]
+    b.add_section_table(
+        "G. Final Site Status & Remarks",
+        ["Particulars", "Details"],
+        fss_rows,
+        col_widths=[w * 0.35, w * 0.65],
+    )
+
+    # H. Site Engineer Final Remarks
+    rem = fin_sum.get("site_engineer_final_remarks") or {}
+    b.add_summary_box(
+        "H. Site Engineer Final Remarks",
+        [
+            f"<b>1. Today's work completed:</b> {e(rem.get('today_work_completed'))}",
+            f"<b>2. Pending work details:</b> {e(rem.get('pending_work_details'))}",
+            f"<b>3. Reasons for delay:</b> {e(rem.get('reasons_for_delay'))}",
+            f"<b>4. Additional material required:</b> {e(rem.get('additional_material_required'))}",
+            f"<b>5. Additional labour required:</b> {e(rem.get('additional_labour_required'))}",
+            f"<b>6. Tomorrow's priority work:</b> {e(rem.get('tomorrow_priority_work'))}",
+            f"<b>7. Client / Project Manager remarks:</b> {e(rem.get('client_pm_remarks'))}",
+        ],
+    )
+
+    footer_parts = [
+        p
+        for p in (
+            comp.get("company_name"),
+            comp.get("mobile_number"),
+            comp.get("email"),
+            comp.get("website"),
+        )
+        if p
+    ]
+    footer_note = " | ".join(footer_parts) if footer_parts else "Generated by InfraPilot Construction Management System"
+    return b.build(footer_note=footer_note)
 
 
 @router.get("/daily/export/pdf")
@@ -2198,35 +2634,19 @@ async def export_daily_pdf(
     current_user: User = Depends(require_roles(REPORT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session),
 ):
+    from app.services.dpr_service import build_full_dpr_payload
+
     await assert_project_access(db, project_id=project_id, current_user=current_user)
-    dsr = await db.scalar(
-        select(m.DailySiteReport).where(
-            m.DailySiteReport.project_id == project_id,
-            m.DailySiteReport.report_date == report_date,
-        )
-    )
+    payload = await build_full_dpr_payload(db, project_id=project_id, report_date=report_date)
+    if not payload:
+        raise NotFoundError("Project not found")
 
-    b = PdfReportBuilder(f"Daily Report - {report_date}")
-    b.add_info_table([("Project ID", str(project_id), "Report Date", str(report_date))])
-
-    if dsr:
-        b.add_summary_box(
-            "SITE DETAILS",
-            [
-                f"<b>Work Done:</b> {dsr.work_done}",
-                f"Weather: {dsr.weather}",
-                f"Remarks: {dsr.remarks}",
-            ],
-        )
-    else:
-        b.add_summary_box("SITE DETAILS", ["No data available"])
-
-    stream = b.build()
+    stream = await run_in_threadpool(_build_daily_pdf_document, payload, report_date)
 
     return StreamingResponse(
         stream,
         media_type="application/pdf",
-        headers={"Content-Disposition": "attachment; filename=daily_report.pdf"},
+        headers={"Content-Disposition": f"attachment; filename=dpr_{project_id}_{report_date}.pdf"},
     )
 
 
@@ -2717,7 +3137,7 @@ async def client_report_download(
     )
 
     headers = ["Date", "Work Done"]
-    rows = [[str(r.report_date), r.work_done] for r in reports]
+    rows = [[str(r.report_date), _escape_pdf_text(r.work_done)] for r in reports]
     b.add_section_table(
         "DAILY SITE REPORTS", headers, rows, empty_text="No data available"
     )
@@ -2785,7 +3205,7 @@ async def combined_report(
     )
 
     headers = ["Date", "Work Done"]
-    rows = [[str(r.report_date), r.work_done] for r in dsr_list]
+    rows = [[str(r.report_date), _escape_pdf_text(r.work_done)] for r in dsr_list]
     b.add_section_table("WORK SUMMARY", headers, rows, empty_text="No data available")
 
     stream = b.build()
@@ -3459,7 +3879,7 @@ async def export_project_report_pdf(
     )
 
     headers = ["Date", "Work Done"]
-    rows = [[str(r["date"]), r["work_done"]] for r in response["daily_reports"]]
+    rows = [[str(r["date"]), _escape_pdf_text(r["work_done"])] for r in response["daily_reports"]]
     b.add_section_table(
         "DAILY WORK LOGS", headers, rows, empty_text="No data available"
     )
