@@ -786,14 +786,96 @@ async def pay_bill(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("billing.edit")),
 ):
+    from app.core.enums import AccountType
+    from app.models.invoice import Transaction
+    from app.utils.accounting import (
+        _get_or_create_company_account,
+        get_primary_cash_account,
+    )
+
     obj = await db.get(RABill, id)
     if not obj:
         raise NotFoundError("Bill not found")
 
     await assert_project_access(db, project_id=obj.project_id, current_user=current_user)
 
-    if obj.status != "Approved":
+    if obj.status not in ("Approved", "Partial"):
         raise ValidationError("Only approved bills can be paid")
+
+    already_paid = await db.scalar(
+        select(func.coalesce(func.sum(Transaction.amount), Decimal("0.00"))).where(
+            Transaction.linked_to == f"ra:{obj.id}"
+        )
+    )
+    remaining = max(
+        Decimal("0.00"),
+        Decimal(str(obj.total_amount or 0)) - Decimal(str(already_paid or 0)),
+    )
+
+    if remaining > Decimal("0.00"):
+        project = await db.get(Project, obj.project_id)
+        bill_company_id = (
+            getattr(project, "company_id", None)
+            or getattr(current_user, "company_id", None)
+        )
+        txn = Transaction(
+            project_id=obj.project_id,
+            type="payment",
+            amount=remaining,
+            mode="BankTransfer",
+            reference=f"RA-{obj.id}",
+            linked_to=f"ra:{obj.id}",
+            created_by=current_user.id,
+        )
+        db.add(txn)
+        await db.flush()
+
+        if bill_company_id is not None:
+            contractor_acc = await _get_or_create_company_account(
+                db,
+                code="CONTRACTOR_PAYABLE",
+                name="Contractor Payable",
+                account_type=AccountType.LIABILITY,
+                company_id=bill_company_id,
+            )
+            try:
+                pay_acc = await get_primary_cash_account(db, company_id=bill_company_id)
+            except ValueError:
+                pay_acc = await _get_or_create_company_account(
+                    db,
+                    code="CASH",
+                    name="Primary Cash",
+                    account_type=AccountType.ASSET,
+                    company_id=bill_company_id,
+                )
+
+            je = JournalEntry(
+                entry_type="Payment",
+                journal_number=f"J-RAPAY-{obj.id}-{txn.id}",
+                entry_date=date.today(),
+                description=f"Payment for RA {obj.id}",
+                status="Posted",
+                created_by=current_user.id,
+            )
+            db.add(je)
+            await db.flush()
+            txn.journal_entry_id = je.id
+            db.add_all(
+                [
+                    JournalLine(
+                        entry_id=je.id,
+                        account_id=contractor_acc.id,
+                        debit=remaining,
+                        credit=Decimal("0"),
+                    ),
+                    JournalLine(
+                        entry_id=je.id,
+                        account_id=pay_acc.id,
+                        debit=Decimal("0"),
+                        credit=remaining,
+                    ),
+                ]
+            )
 
     obj.status = "Paid"
 

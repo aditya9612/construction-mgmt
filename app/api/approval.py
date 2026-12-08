@@ -630,11 +630,19 @@ async def reject(
 
     entity_type_lower = obj.entity_type.lower()
     if entity_type_lower == "bill":
+        from sqlalchemy import delete as sql_delete
         from app.api.billing import release_measurement_if_unbilled
+        from app.models.owner import OwnerTransaction
 
         entity.status = "Rejected"
         await release_measurement_if_unbilled(
             db, getattr(entity, "measurement_id", None), exclude_bill_id=entity.id
+        )
+        await db.execute(
+            sql_delete(OwnerTransaction).where(
+                OwnerTransaction.reference_type == "ra_bill",
+                OwnerTransaction.reference_id == entity.id,
+            )
         )
 
     elif entity_type_lower == "journal_entry":

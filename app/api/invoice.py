@@ -324,7 +324,7 @@ async def create_invoice_from_quotation(
         db.add(invoice)
         await db.flush()
 
-        await _post_invoice_journal(db, invoice)
+        await _post_invoice_journal(db, invoice, created_by=current_user.id)
 
         # 9. Owner ledger entry
         owner_txn = OwnerTransaction(
@@ -700,7 +700,9 @@ async def generate_invoice_pdf(
     return render_invoice_pdf_response(obj)
 
 
-async def _post_invoice_journal(db: AsyncSession, invoice: Invoice):
+async def _post_invoice_journal(
+    db: AsyncSession, invoice: Invoice, created_by: Optional[int] = None
+):
     if invoice.company_id is None:
         return
 
@@ -717,6 +719,7 @@ async def _post_invoice_journal(db: AsyncSession, invoice: Invoice):
         entry_date=date.today(),
         description=invoice.description or f"Invoice {invoice.id} posted",
         status="Posted",
+        created_by=created_by,
     )
     db.add(je)
     await db.flush()
@@ -839,7 +842,7 @@ async def create_labour_invoice(
         db.add(obj)
         await db.flush()
 
-        await _post_invoice_journal(db, obj)
+        await _post_invoice_journal(db, obj, created_by=current_user.id)
 
         # 7. Owner ledger entry
         owner_txn = OwnerTransaction(
@@ -915,7 +918,7 @@ async def create_material_invoice(
         db.add(obj)
         await db.flush()
 
-        await _post_invoice_journal(db, obj)
+        await _post_invoice_journal(db, obj, created_by=current_user.id)
 
         owner_txn = OwnerTransaction(
             owner_id=project.owner_id,
@@ -1018,7 +1021,7 @@ async def create_invoice_from_measurement(
         db.add(obj)
         await db.flush()
 
-        await _post_invoice_journal(db, obj)
+        await _post_invoice_journal(db, obj, created_by=current_user.id)
 
         # 5. Owner ledger entry
         owner_txn = OwnerTransaction(
@@ -1198,6 +1201,7 @@ async def pay_invoice(
                 entry_date=date.today(),
                 description=f"Payment received for Invoice {invoice.id}",
                 status="Posted",
+                created_by=current_user.id,
             )
             db.add(je)
             await db.flush()
@@ -1516,6 +1520,7 @@ async def create_manual_receivable(
         entry_date=payload.due_date,
         description=payload.description,
         status="Posted",
+        created_by=current_user.id,
     )
     db.add(je)
     await db.flush()

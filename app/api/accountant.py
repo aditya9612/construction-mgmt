@@ -3426,17 +3426,33 @@ async def gst_invoice_register(
         ))
 
     vendor_bills = await db.scalars(
-        select(VendorBill).where(VendorBill.company_id == company_id)
+        select(VendorBill).where(
+            VendorBill.company_id == company_id,
+            VendorBill.status != "REJECTED",
+        )
     )
     for vb in vendor_bills:
+        vb_gst = float(vb.gst_amount or 0.0)
+        vb_taxable = (
+            float(vb.gross_amount)
+            if vb.gross_amount is not None
+            else max(0.0, float(vb.total_amount or 0.0) - vb_gst)
+        )
         items.append(GSTRegisterItem(
             date=vb.bill_date,
             invoice_no=vb.bill_number,
             type='PURCHASE',
-            party_name='Vendor', # Would join Vendor
-            taxable_amount=float(vb.total_amount), # Simplified
-            gst_amount=0.0, # Simplified
-            invoice_total=float(vb.total_amount)
+            party_name='Vendor',
+            gstin=vb.party_gstin,
+            taxable_amount=vb_taxable,
+            gst_amount=vb_gst,
+            invoice_total=float(vb.total_amount or 0.0),
+            cgst=float(vb.cgst or 0.0),
+            sgst=float(vb.sgst or 0.0),
+            igst=float(vb.igst or 0.0),
+            invoice_copy_url=vb.vendor_invoice_url,
+            gst_document_url=vb.gst_document_url,
+            attachments=vb.vendor_invoice_url,
         ))
 
     return items
@@ -3462,6 +3478,7 @@ async def generate_gst_return(
     sales = await db.execute(
         select(func.sum(Invoice.amount), func.sum(Invoice.gst_amount))
         .where(Invoice.company_id == company_id)
+        .where(Invoice.status != "CANCELLED")
         .where(extract('year', Invoice.created_at) == year)
         .where(extract('month', Invoice.created_at) == month)
     )
@@ -3469,14 +3486,15 @@ async def generate_gst_return(
     taxable_value = float(taxable_value or 0.0)
     gst_liability = float(gst_liability or 0.0)
 
-    # ITC Available from company-owned Vendor Bills
+    # ITC Available from company-owned active Vendor Bills' actual gst_amount
     purchases = await db.execute(
-        select(func.sum(VendorBill.total_amount)) # Simplified as VendorBill lacks gst_amount currently
+        select(func.coalesce(func.sum(VendorBill.gst_amount), 0))
         .where(VendorBill.company_id == company_id)
+        .where(VendorBill.status != "REJECTED")
         .where(extract('year', VendorBill.bill_date) == year)
         .where(extract('month', VendorBill.bill_date) == month)
     )
-    itc_available = float(purchases.scalar() or 0.0) * 0.18 # Mock 18% ITC for demo
+    itc_available = float(purchases.scalar() or 0.0)
 
     gst = GSTReturn(
         company_id=company_id,
