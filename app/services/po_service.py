@@ -13,7 +13,7 @@ from app.models.company import Company
 from app.models.master_data import MaterialMaster, Unit
 from app.models.inventory import GoodsReceiptNote
 from app.models.user import ActivityLog, User
-from app.services.sequence_service import allocate_material_code
+from app.services.sequence_service import allocate_material_code, allocate_material_codes
 from app.services.notification_service import create_notification, notify_company_stakeholders
 from app.utils.helpers import AppError, NotFoundError
 
@@ -131,24 +131,13 @@ async def _validate_boq_budget_and_bom_caps(
     return is_overrun
 
 
-async def create_purchase_order(
+async def _resolve_po_company_and_project(
     db: AsyncSession,
     company_id: Optional[int],
-    user_id: int,
-    supplier_id: int,
-    items: List[Dict[str, Any]],
-    project_id: Optional[int] = None,
-    is_company_wide: bool = False,
-    boq_item_id: Optional[int] = None,
-    site_request_id: Optional[int] = None,
-    po_number: Optional[str] = None,
-    overrun_reason: Optional[str] = None,
-) -> PurchaseOrder:
-    """
-    Creates a multi-item Purchase Order with 100% backward compatibility
-    for single-item legacy queries and VendorBill foreign keys.
-    """
-    # 1. Tenant & Project Validation
+    project_id: Optional[int],
+    is_company_wide: bool,
+) -> int:
+    """Validates tenant isolation and project/company scope for PO creation."""
     if not is_company_wide:
         if not project_id:
             raise AppError(status_code=400, message="Project ID is required for site-specific Purchase Orders")
@@ -159,22 +148,30 @@ async def create_purchase_order(
             raise AppError(status_code=400, message="Project must belong to a company")
         if company_id is not None and project.company_id != company_id:
             raise AppError(status_code=403, message="Forbidden: Project belongs to a different company")
-        effective_company_id = project.company_id
-    else:
-        effective_company_id = company_id
-        if not effective_company_id:
-            raise AppError(status_code=400, message="Tenant company_id is required for company-wide Purchase Orders")
-        company = await db.get(Company, effective_company_id)
-        if not company:
-            raise NotFoundError(f"Company with ID {effective_company_id} not found")
-        if project_id:
-            project = await db.get(Project, project_id)
-            if not project:
-                raise NotFoundError(f"Project with ID {project_id} not found")
-            if project.company_id is not None and project.company_id != effective_company_id:
-                raise AppError(status_code=403, message="Forbidden: Project belongs to a different company")
+        return project.company_id
 
-    # 2. Supplier Validation
+    if not company_id:
+        raise AppError(status_code=400, message="Tenant company_id is required for company-wide Purchase Orders")
+    company = await db.get(Company, company_id)
+    if not company:
+        raise NotFoundError(f"Company with ID {company_id} not found")
+    if project_id:
+        project = await db.get(Project, project_id)
+        if not project:
+            raise NotFoundError(f"Project with ID {project_id} not found")
+        if project.company_id is not None and project.company_id != company_id:
+            raise AppError(status_code=403, message="Forbidden: Project belongs to a different company")
+    return company_id
+
+
+async def _validate_supplier_and_items(
+    db: AsyncSession,
+    effective_company_id: int,
+    project_id: Optional[int],
+    supplier_id: int,
+    items: List[Dict[str, Any]],
+) -> Tuple[Decimal, Decimal, List[Dict[str, Any]]]:
+    """Validates supplier ownership and every line item before persisting a PO."""
     supplier = await db.get(Supplier, supplier_id)
     if not supplier:
         raise NotFoundError(f"Supplier with ID {supplier_id} not found")
@@ -184,14 +181,9 @@ async def create_purchase_order(
     if not items:
         raise AppError(status_code=400, message="Purchase Order must contain at least one line item")
 
-    # 3. Sequence generation if po_number not explicitly passed
-    if not po_number:
-        po_number = await generate_po_number(db)
-
-    # 4. Atomic Validation of all items before persistence
     total_po_amount = Decimal("0.00")
     total_po_quantity = Decimal("0.000")
-    validated_items = []
+    validated_items: List[Dict[str, Any]] = []
 
     for item_data in items:
         qty = Decimal(str(item_data.get("quantity", "0.000")))
@@ -258,49 +250,62 @@ async def create_purchase_order(
             "unit": unit_name,
         })
 
-    # 4.1 P2 & Gap 5: Strict BOQ Budget & BOM Quantity Validation Check (optional overrun_reason allows submission for approval)
-    clean_overrun_reason = overrun_reason.strip() if overrun_reason and overrun_reason.strip() else None
-    is_overrun = False
-    if boq_item_id is not None:
-        is_overrun = await _validate_boq_budget_and_bom_caps(
-            db=db,
-            boq_item_id=boq_item_id,
-            project_id=project_id,
-            po_total_amount=total_po_amount,
-            line_items=validated_items,
-            overrun_reason=clean_overrun_reason,
-        )
+    return total_po_quantity, total_po_amount, validated_items
 
-    # 4.2 Gap 4: Validate Site Request (Material Indent) linkage if provided
-    site_req = None
-    if site_request_id is not None:
-        site_req = (
-            await db.execute(
-                select(SiteRequest).where(SiteRequest.id == site_request_id).with_for_update()
-            )
-        ).scalar_one_or_none()
-        if not site_req:
-            raise NotFoundError(f"Site Request {site_request_id} not found")
-        if project_id and site_req.project_id != project_id:
-            raise AppError(status_code=400, message=f"Site Request {site_request_id} belongs to a different project")
-        if site_req.status != "Approved":
-            raise AppError(
-                status_code=400,
-                message=f"Site Request {site_request_id} must be 'Approved' before creating a Purchase Order (current status: '{site_req.status}').",
-            )
-        existing_po_for_req = await db.scalar(
-            select(PurchaseOrder.id).where(
-                PurchaseOrder.site_request_id == site_request_id,
-                PurchaseOrder.status.notin_(["CANCELLED", "REJECTED"]),
-                PurchaseOrder.is_deleted == False,
-            )
-        )
-        if existing_po_for_req:
-            raise AppError(
-                status_code=400,
-                message=f"Site Request {site_request_id} is already linked to active Purchase Order #{existing_po_for_req}.",
-            )
 
+async def _validate_and_lock_site_request(
+    db: AsyncSession,
+    site_request_id: Optional[int],
+    project_id: Optional[int],
+) -> Optional[SiteRequest]:
+    if site_request_id is None:
+        return None
+    site_req = (
+        await db.execute(
+            select(SiteRequest).where(SiteRequest.id == site_request_id).with_for_update()
+        )
+    ).scalar_one_or_none()
+    if not site_req:
+        raise NotFoundError(f"Site Request {site_request_id} not found")
+    if project_id and site_req.project_id != project_id:
+        raise AppError(status_code=400, message=f"Site Request {site_request_id} belongs to a different project")
+    if site_req.status != "Approved":
+        raise AppError(
+            status_code=400,
+            message=f"Site Request {site_request_id} must be 'Approved' before creating a Purchase Order (current status: '{site_req.status}').",
+        )
+    existing_po_for_req = await db.scalar(
+        select(PurchaseOrder.id).where(
+            PurchaseOrder.site_request_id == site_request_id,
+            PurchaseOrder.status.notin_(["CANCELLED", "REJECTED"]),
+            PurchaseOrder.is_deleted == False,
+        )
+    )
+    if existing_po_for_req:
+        raise AppError(
+            status_code=400,
+            message=f"Site Request {site_request_id} is already linked to active Purchase Order #{existing_po_for_req}.",
+        )
+    return site_req
+
+
+async def _persist_single_po(
+    db: AsyncSession,
+    *,
+    effective_company_id: int,
+    user_id: int,
+    supplier_id: int,
+    project_id: Optional[int],
+    is_company_wide: bool,
+    boq_item_id: Optional[int],
+    site_request_id: Optional[int],
+    po_number: str,
+    overrun_reason: Optional[str],
+    is_overrun: bool,
+    total_po_quantity: Decimal,
+    total_po_amount: Decimal,
+    validated_items: List[Dict[str, Any]],
+) -> PurchaseOrder:
     first_item = validated_items[0]
     po = PurchaseOrder(
         company_id=effective_company_id,
@@ -316,27 +321,26 @@ async def create_purchase_order(
         rate=first_item["rate"],
         quantity=total_po_quantity,
         total_amount=total_po_amount,
-        overrun_reason=clean_overrun_reason,
+        overrun_reason=overrun_reason,
     )
     db.add(po)
-    if site_req is not None:
-        site_req.status = "Converted"
     await db.flush()
 
     for v_item in validated_items:
-        po_item = PurchaseOrderItem(
-            purchase_order_id=po.id,
-            material_master_id=v_item["mat_master_id"],
-            material_id=v_item["mat_id"],
-            material_name=v_item["mat_name"],
-            quantity=v_item["qty"],
-            received_quantity=Decimal("0.000"),
-            rate=v_item["rate"],
-            total_amount=v_item["item_total"],
-            unit=v_item["unit"],
-            status="PENDING",
+        db.add(
+            PurchaseOrderItem(
+                purchase_order_id=po.id,
+                material_master_id=v_item["mat_master_id"],
+                material_id=v_item["mat_id"],
+                material_name=v_item["mat_name"],
+                quantity=v_item["qty"],
+                received_quantity=Decimal("0.000"),
+                rate=v_item["rate"],
+                total_amount=v_item["item_total"],
+                unit=v_item["unit"],
+                status="PENDING",
+            )
         )
-        db.add(po_item)
 
     if user_id and await db.scalar(select(User.id).where(User.id == user_id)):
         db.add(
@@ -348,27 +352,217 @@ async def create_purchase_order(
                 details={
                     "po_number": po.po_number,
                     "project_id": po.project_id,
-                    "overrun_reason": clean_overrun_reason,
+                    "overrun_reason": overrun_reason,
                 },
             )
         )
 
-    overrun_note = f" [BOQ Overrun Reason: {clean_overrun_reason}]" if is_overrun and clean_overrun_reason else ""
+    overrun_note = f" [BOQ Overrun Reason: {overrun_reason}]" if is_overrun and overrun_reason else ""
     await notify_company_stakeholders(
         db=db,
         company_id=po.company_id,
         project_id=po.project_id,
         actor_id=user_id,
         title=f"Purchase Order Created: {po.po_number}" + (" (Overrun Approval Required)" if is_overrun else ""),
-        message=f"PO {po.po_number} with {len(items)} item(s) created by User #{user_id}.{overrun_note}",
+        message=f"PO {po.po_number} with {len(validated_items)} item(s) created by User #{user_id}.{overrun_note}",
         type="warning" if is_overrun else "info",
         link=f"/procurement/po/{po.id}",
     )
+    return po
+
+
+async def create_purchase_order(
+    db: AsyncSession,
+    company_id: Optional[int],
+    user_id: int,
+    supplier_id: int,
+    items: List[Dict[str, Any]],
+    project_id: Optional[int] = None,
+    is_company_wide: bool = False,
+    boq_item_id: Optional[int] = None,
+    site_request_id: Optional[int] = None,
+    po_number: Optional[str] = None,
+    overrun_reason: Optional[str] = None,
+) -> PurchaseOrder:
+    """
+    Creates a multi-item Purchase Order with 100% backward compatibility
+    for single-item legacy queries and VendorBill foreign keys.
+    """
+    effective_company_id = await _resolve_po_company_and_project(
+        db, company_id, project_id, is_company_wide
+    )
+    total_po_quantity, total_po_amount, validated_items = await _validate_supplier_and_items(
+        db, effective_company_id, project_id, supplier_id, items
+    )
+
+    if not po_number:
+        po_number = await generate_po_number(db)
+
+    clean_overrun_reason = overrun_reason.strip() if overrun_reason and overrun_reason.strip() else None
+    is_overrun = False
+    if boq_item_id is not None:
+        is_overrun = await _validate_boq_budget_and_bom_caps(
+            db=db,
+            boq_item_id=boq_item_id,
+            project_id=project_id,
+            po_total_amount=total_po_amount,
+            line_items=validated_items,
+            overrun_reason=clean_overrun_reason,
+        )
+
+    site_req = await _validate_and_lock_site_request(db, site_request_id, project_id)
+    po = await _persist_single_po(
+        db,
+        effective_company_id=effective_company_id,
+        user_id=user_id,
+        supplier_id=supplier_id,
+        project_id=project_id,
+        is_company_wide=is_company_wide,
+        boq_item_id=boq_item_id,
+        site_request_id=site_request_id,
+        po_number=po_number,
+        overrun_reason=clean_overrun_reason,
+        is_overrun=is_overrun,
+        total_po_quantity=total_po_quantity,
+        total_po_amount=total_po_amount,
+        validated_items=validated_items,
+    )
+    if site_req is not None:
+        site_req.status = "Converted"
 
     await db.flush()
     await db.commit()
     await db.refresh(po)
     return po
+
+
+async def create_bulk_purchase_orders(
+    db: AsyncSession,
+    company_id: Optional[int],
+    user_id: int,
+    supplier_orders: List[Dict[str, Any]],
+    project_id: Optional[int] = None,
+    is_company_wide: bool = False,
+    boq_item_id: Optional[int] = None,
+    site_request_id: Optional[int] = None,
+    overrun_reason: Optional[str] = None,
+) -> List[PurchaseOrder]:
+    """
+    Atomically creates one PurchaseOrder per supplier inside a single transaction,
+    enforcing combined BOQ budget & BOM cap checks across the whole batch.
+    """
+    if not supplier_orders:
+        raise AppError(status_code=400, message="At least one supplier order is required")
+
+    effective_company_id = await _resolve_po_company_and_project(
+        db, company_id, project_id, is_company_wide
+    )
+
+    seen_suppliers: set[int] = set()
+    custom_po_numbers: List[str] = []
+    prepared_orders: List[Dict[str, Any]] = []
+    combined_amount = Decimal("0.00")
+    combined_items: List[Dict[str, Any]] = []
+
+    for grp in supplier_orders:
+        sup_id = grp["supplier_id"]
+        if sup_id in seen_suppliers:
+            raise AppError(
+                status_code=400,
+                message=f"Duplicate supplier_id {sup_id} in bulk Purchase Order request",
+            )
+        seen_suppliers.add(sup_id)
+
+        tot_qty, tot_amt, v_items = await _validate_supplier_and_items(
+            db, effective_company_id, project_id, sup_id, grp["items"]
+        )
+        combined_amount += tot_amt
+        combined_items.extend(v_items)
+
+        raw_po_num = (grp.get("po_number") or "").strip() or None
+        if raw_po_num:
+            if raw_po_num in custom_po_numbers:
+                raise AppError(
+                    status_code=400,
+                    message=f"Duplicate PO number '{raw_po_num}' in bulk request",
+                )
+            custom_po_numbers.append(raw_po_num)
+
+        grp_reason = grp.get("overrun_reason") or overrun_reason
+        clean_reason = grp_reason.strip() if grp_reason and grp_reason.strip() else None
+
+        prepared_orders.append(
+            {
+                "supplier_id": sup_id,
+                "po_number": raw_po_num,
+                "overrun_reason": clean_reason,
+                "total_qty": tot_qty,
+                "total_amt": tot_amt,
+                "validated_items": v_items,
+            }
+        )
+
+    if custom_po_numbers:
+        existing_num = await db.scalar(
+            select(PurchaseOrder.po_number).where(PurchaseOrder.po_number.in_(custom_po_numbers))
+        )
+        if existing_num:
+            raise AppError(status_code=400, message=f"PO number '{existing_num}' already exists")
+
+    batch_clean_reason = overrun_reason.strip() if overrun_reason and overrun_reason.strip() else None
+    effective_boq_reason = batch_clean_reason or next(
+        (p["overrun_reason"] for p in prepared_orders if p["overrun_reason"]), None
+    )
+    is_overrun = False
+    if boq_item_id is not None:
+        is_overrun = await _validate_boq_budget_and_bom_caps(
+            db=db,
+            boq_item_id=boq_item_id,
+            project_id=project_id,
+            po_total_amount=combined_amount,
+            line_items=combined_items,
+            overrun_reason=effective_boq_reason,
+        )
+
+    site_req = await _validate_and_lock_site_request(db, site_request_id, project_id)
+
+    missing_num_count = sum(1 for p in prepared_orders if p["po_number"] is None)
+    allocated_codes = (
+        await allocate_material_codes(db, count=missing_num_count, prefix="PO", padding=5)
+        if missing_num_count > 0
+        else []
+    )
+    code_iter = iter(allocated_codes)
+
+    created_pos: List[PurchaseOrder] = []
+    for p in prepared_orders:
+        po_num = p["po_number"] or next(code_iter)
+        po = await _persist_single_po(
+            db,
+            effective_company_id=effective_company_id,
+            user_id=user_id,
+            supplier_id=p["supplier_id"],
+            project_id=project_id,
+            is_company_wide=is_company_wide,
+            boq_item_id=boq_item_id,
+            site_request_id=site_request_id,
+            po_number=po_num,
+            overrun_reason=p["overrun_reason"],
+            is_overrun=is_overrun,
+            total_po_quantity=p["total_qty"],
+            total_po_amount=p["total_amt"],
+            validated_items=p["validated_items"],
+        )
+        created_pos.append(po)
+
+    if site_req is not None:
+        site_req.status = "Converted"
+
+    await db.flush()
+    await db.commit()
+    for po in created_pos:
+        await db.refresh(po)
+    return created_pos
 
 
 async def approve_purchase_order(

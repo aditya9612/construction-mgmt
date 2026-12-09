@@ -87,6 +87,46 @@ class PurchaseOrderOut(BaseModel):
     items: List[PurchaseOrderItemOut] = []
 
 
+class SupplierPurchaseOrderGroup(BaseModel):
+    supplier_id: int
+    po_number: Optional[str] = None
+    overrun_reason: Optional[str] = Field(default=None, max_length=500)
+    items: List[PurchaseOrderItemCreate] = Field(..., min_length=1)
+
+
+class PurchaseOrderBulkCreate(BaseModel):
+    company_id: Optional[int] = None
+    project_id: Optional[int] = None
+    is_company_wide: bool = False
+    boq_item_id: Optional[int] = None
+    site_request_id: Optional[int] = None
+    overrun_reason: Optional[str] = Field(default=None, max_length=500)
+
+    supplier_orders: Optional[List[SupplierPurchaseOrderGroup]] = None
+    supplier_ids: Optional[List[int]] = None
+    items: Optional[List[PurchaseOrderItemCreate]] = None
+
+    @model_validator(mode="after")
+    def validate_bulk_structure(self):
+        has_groups = bool(self.supplier_orders)
+        has_flat = bool(self.supplier_ids) or bool(self.items)
+        if has_groups and has_flat:
+            raise ValueError(
+                "Provide either 'supplier_orders' OR ('supplier_ids' + 'items'), not both."
+            )
+        if not has_groups:
+            if not self.supplier_ids or not self.items:
+                raise ValueError(
+                    "Either 'supplier_orders' or both 'supplier_ids' and 'items' must be provided."
+                )
+        return self
+
+
+class PurchaseOrderBulkOut(BaseModel):
+    created_count: int
+    purchase_orders: List[PurchaseOrderOut]
+
+
 # ================= GOODS RECEIPT NOTE (GRN) SCHEMAS =================
 
 class GoodsReceiptNoteItemCreate(BaseModel):

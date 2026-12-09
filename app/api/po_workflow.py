@@ -9,10 +9,13 @@ from app.schemas.inventory_workflow import (
     PurchaseOrderCreate,
     PurchaseOrderUpdate,
     PurchaseOrderOut,
+    PurchaseOrderBulkCreate,
+    PurchaseOrderBulkOut,
 )
 from app.schemas.material import MessageResponse
 from app.services.po_service import (
     create_purchase_order,
+    create_bulk_purchase_orders,
     approve_purchase_order,
     get_purchase_order,
     list_purchase_orders,
@@ -73,6 +76,57 @@ async def create_po_endpoint(
         overrun_reason=payload.overrun_reason,
     )
     return po
+
+
+@router.post("/create-bulk", response_model=PurchaseOrderBulkOut, status_code=status.HTTP_201_CREATED)
+async def create_bulk_po_endpoint(
+    payload: PurchaseOrderBulkCreate,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(require_permission("po.create")),
+):
+    """Creates one atomic Purchase Order per supplier across multiple suppliers."""
+    eff_comp = _enforce_company_isolation(current_user, payload.company_id)
+    if payload.is_company_wide and not eff_comp:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Tenant company_id is required for company-wide Purchase Orders",
+        )
+
+    if payload.supplier_orders is not None:
+        orders_payload = [
+            {
+                "supplier_id": grp.supplier_id,
+                "po_number": grp.po_number,
+                "overrun_reason": grp.overrun_reason,
+                "items": [item.model_dump() for item in grp.items],
+            }
+            for grp in payload.supplier_orders
+        ]
+    else:
+        shared_items = [item.model_dump() for item in (payload.items or [])]
+        orders_payload = [
+            {
+                "supplier_id": sid,
+                "items": shared_items,
+            }
+            for sid in (payload.supplier_ids or [])
+        ]
+
+    created_pos = await create_bulk_purchase_orders(
+        db=db,
+        company_id=eff_comp,
+        user_id=current_user.id,
+        supplier_orders=orders_payload,
+        project_id=payload.project_id,
+        is_company_wide=payload.is_company_wide,
+        boq_item_id=payload.boq_item_id,
+        site_request_id=payload.site_request_id,
+        overrun_reason=payload.overrun_reason,
+    )
+    return PurchaseOrderBulkOut(
+        created_count=len(created_pos),
+        purchase_orders=created_pos,
+    )
 
 
 @router.post("/{po_id}/approve", response_model=PurchaseOrderOut)
