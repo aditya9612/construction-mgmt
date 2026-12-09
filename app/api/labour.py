@@ -9,7 +9,7 @@ from sqlalchemy.orm import selectinload
 from typing import Optional
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func, or_, select, extract, tuple_, and_
+from sqlalchemy import func, or_, select, delete, extract, tuple_, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from app.cache import redis as r
@@ -19,7 +19,13 @@ from app.core.validators import validate_and_save_image
 from app.db.session import get_db_session
 from app.middlewares.rate_limiter import default_rate_limiter_dependency
 from app.models.contractor import Contractor
-from app.models.labour import Labour, LabourAttendance, LabourPayroll, LabourProject
+from app.models.labour import (
+    Labour,
+    LabourAttendance,
+    LabourPayroll,
+    LabourProject,
+    LabourWageRecord,
+)
 from app.models.master_data import LabourType
 from app.models.user import UserAttendance
 from app.schemas.user import UserAttendanceOut
@@ -36,7 +42,8 @@ from app.core.logger import logger
 import pandas as pd
 from app.utils.common import assert_project_access, generate_business_id
 from app.utils.qr import generate_qr
-from app.models.project import Project, ProjectMember
+from app.models.project import DSRLabour, Project, ProjectMember
+from app.models.quotation import QuotationLabour
 from sqlalchemy.exc import IntegrityError
 from fastapi import File, UploadFile, Form
 from app.utils.pagination import PaginationParams
@@ -721,7 +728,9 @@ async def delete_labour(
             status_code=403,
             detail="Super Admin cannot delete labour directly",
         )
-    obj = await db.scalar(select(Labour).where(Labour.id == labour_id))
+    obj = await db.scalar(
+        select(Labour).where(Labour.id == labour_id).with_for_update()
+    )
 
     if not obj or obj.company_id != current_user.company_id:
         raise NotFoundError("Labour record not found")
@@ -751,20 +760,67 @@ async def delete_labour(
         if not allowed:
             raise PermissionDeniedError("No access to this labour")
 
-    if obj.user_id:
-        user = await db.get(User, obj.user_id)
+    # Block hard delete when historical/financial records exist so audit trails stay intact
+    dependency_checks = [
+        (LabourAttendance, LabourAttendance.labour_id, "attendance"),
+        (LabourPayroll, LabourPayroll.labour_id, "payroll"),
+        (LabourWageRecord, LabourWageRecord.labour_id, "wage"),
+        (DSRLabour, DSRLabour.labour_id, "DSR"),
+        (Expense, Expense.labour_id, "expense"),
+        (QuotationLabour, QuotationLabour.labour_id, "quotation"),
+    ]
+    for model_cls, fk_col, label in dependency_checks:
+        if await db.scalar(select(model_cls.id).where(fk_col == labour_id).limit(1)):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Cannot permanently delete labour with existing {label} records. "
+                    "Use the update API to mark as INACTIVE instead."
+                ),
+            )
 
-        if user:
-            user.is_active = False
+    linked_user_id = obj.user_id
+    obj.user_id = None
+    await db.delete(obj)
 
-    obj.status = LabourStatus.INACTIVE
+    try:
+        await db.flush()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Cannot permanently delete labour because it is referenced by existing records. "
+                "Use the update API to mark as INACTIVE instead."
+            ),
+        )
 
-    await db.flush()
+    # Clean up the companion Labour user account if unused elsewhere
+    if linked_user_id:
+        other_labour_id = await db.scalar(
+            select(Labour.id).where(Labour.user_id == linked_user_id).limit(1)
+        )
+        user = await db.get(User, linked_user_id)
+        if user and user.role == UserRole.LABOUR.value and other_labour_id is None:
+            try:
+                async with db.begin_nested():
+                    await db.execute(
+                        delete(ProjectMember).where(ProjectMember.user_id == linked_user_id)
+                    )
+                    await db.execute(
+                        delete(User).where(User.id == linked_user_id)
+                    )
+                    db.expunge(user)
+                    await db.flush()
+            except IntegrityError:
+                user_row = await db.get(User, linked_user_id)
+                if user_row:
+                    user_row.is_active = False
 
     await r.bump_cache_version(redis, VERSION_KEY)
     await r.bump_cache_version(redis, "dashboard_version")
 
-    return {"message": "Labour deactivated successfully"}
+    return {"message": "Labour deleted permanently"}
 
 
 # @router.post("/assign-project", response_model=s.LabourProjectOut)
