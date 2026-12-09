@@ -58,6 +58,60 @@ def build_response(contractor: Contractor) -> ContractorOut:
     )
 
 
+async def _ensure_unique_contractor_fields(
+    db: AsyncSession,
+    *,
+    company_id: Optional[int],
+    gst_number: Optional[str],
+    contact_number: Optional[str],
+    exclude_contractor_id: Optional[int] = None,
+) -> None:
+    """Validates unique contractor GST number (per company) and contact number."""
+    if gst_number:
+        gst_stmt = select(Contractor.id).where(
+            Contractor.company_id == company_id,
+            Contractor.gst_number == gst_number,
+        )
+        if exclude_contractor_id is not None:
+            gst_stmt = gst_stmt.where(Contractor.id != exclude_contractor_id)
+        if await db.scalar(gst_stmt):
+            raise HTTPException(
+                status_code=400,
+                detail=f"A contractor with GST number '{gst_number}' already exists.",
+            )
+
+    if contact_number:
+        phone_stmt = select(Contractor.id).where(
+            Contractor.contact_number == contact_number,
+        )
+        if exclude_contractor_id is not None:
+            phone_stmt = phone_stmt.where(Contractor.id != exclude_contractor_id)
+        if await db.scalar(phone_stmt):
+            raise HTTPException(
+                status_code=400,
+                detail=f"A contractor with contact number '{contact_number}' already exists.",
+            )
+
+
+def _raise_if_contractor_field_conflict(
+    exc: IntegrityError,
+    *,
+    gst_number: Optional[str],
+    contact_number: Optional[str],
+) -> None:
+    msg = str(exc.orig or exc).lower()
+    if "gst" in msg and gst_number:
+        raise HTTPException(
+            status_code=400,
+            detail=f"A contractor with GST number '{gst_number}' already exists.",
+        )
+    if "contact_number" in msg and contact_number:
+        raise HTTPException(
+            status_code=400,
+            detail=f"A contractor with contact number '{contact_number}' already exists.",
+        )
+
+
 @router.post("", response_model=ContractorOut)
 async def create_contractor(
     data: ContractorCreate,
@@ -69,7 +123,14 @@ async def create_contractor(
     payload = data.model_dump()
     payload["company_id"] = current_user.company_id
 
-    for _ in range(3):  # retry for race condition safety
+    await _ensure_unique_contractor_fields(
+        db,
+        company_id=current_user.company_id,
+        gst_number=payload.get("gst_number"),
+        contact_number=payload.get("contact_number"),
+    )
+
+    for _ in range(3):  # retry for race condition safety on contractor_id
         try:
             payload["contractor_id"] = await generate_business_id(
                 db, Contractor, "contractor_id", "CNT"
@@ -83,8 +144,13 @@ async def create_contractor(
 
             return build_response(contractor)
 
-        except IntegrityError:
+        except IntegrityError as exc:
             await db.rollback()
+            _raise_if_contractor_field_conflict(
+                exc,
+                gst_number=payload.get("gst_number"),
+                contact_number=payload.get("contact_number"),
+            )
 
     raise Exception("Failed to create contractor with unique ID")
 
@@ -204,11 +270,27 @@ async def update_contractor(
     if not update_data:
         logger.warning(f"No fields provided for update contractor_id={contractor_id}")
 
+    await _ensure_unique_contractor_fields(
+        db,
+        company_id=contractor.company_id,
+        gst_number=update_data.get("gst_number"),
+        contact_number=update_data.get("contact_number"),
+        exclude_contractor_id=contractor_id,
+    )
+
     for key, value in update_data.items():
         setattr(contractor, key, value)
 
     try:
         await db.flush()
+    except IntegrityError as exc:
+        await db.rollback()
+        _raise_if_contractor_field_conflict(
+            exc,
+            gst_number=update_data.get("gst_number"),
+            contact_number=update_data.get("contact_number"),
+        )
+        raise HTTPException(status_code=400, detail="Duplicate contractor details")
     except Exception:
         await db.rollback()
         logger.exception(f"Contractor update failed id={contractor_id}")

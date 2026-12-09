@@ -1298,6 +1298,75 @@ async def get_supplier(
 # ================Create_supplier===============
 
 
+async def _ensure_unique_supplier_fields(
+    db: AsyncSession,
+    *,
+    company_id: Optional[int],
+    gst_number: Optional[str],
+    phone_email: Optional[str],
+    exclude_supplier_id: Optional[int] = None,
+) -> None:
+    """Rejects duplicate supplier GST numbers or phone/email values with field-specific messages."""
+    conditions = []
+    if gst_number:
+        conditions.append(Supplier.gst_number == gst_number)
+    if phone_email:
+        conditions.append(Supplier.phone_email == phone_email)
+    if not conditions:
+        return
+
+    stmt = select(Supplier).where(
+        Supplier.is_deleted.is_(False),
+        Supplier.company_id == company_id,
+        or_(*conditions),
+    )
+    if exclude_supplier_id is not None:
+        stmt = stmt.where(Supplier.id != exclude_supplier_id)
+
+    matches = (await db.execute(stmt)).scalars().all()
+    if not matches:
+        return
+
+    gst_conflict = bool(gst_number and any(s.gst_number == gst_number for s in matches))
+    phone_conflict = bool(phone_email and any(s.phone_email == phone_email for s in matches))
+
+    if gst_conflict and phone_conflict:
+        raise HTTPException(
+            status_code=400,
+            detail=f"A supplier with GST number '{gst_number}' and phone/email '{phone_email}' already exists.",
+        )
+    if gst_conflict:
+        raise HTTPException(
+            status_code=400,
+            detail=f"A supplier with GST number '{gst_number}' already exists.",
+        )
+    if phone_conflict:
+        raise HTTPException(
+            status_code=400,
+            detail=f"A supplier with phone/email '{phone_email}' already exists.",
+        )
+
+
+def _raise_supplier_integrity_error(
+    exc: IntegrityError,
+    *,
+    gst_number: Optional[str],
+    phone_email: Optional[str],
+) -> None:
+    msg = str(exc.orig or exc).lower()
+    if "gst" in msg and gst_number:
+        raise HTTPException(
+            status_code=400,
+            detail=f"A supplier with GST number '{gst_number}' already exists.",
+        )
+    if ("phone" in msg or "email" in msg) and phone_email:
+        raise HTTPException(
+            status_code=400,
+            detail=f"A supplier with phone/email '{phone_email}' already exists.",
+        )
+    raise HTTPException(status_code=400, detail="Duplicate supplier")
+
+
 @router.post("/suppliers", response_model=SupplierOut, status_code=201)
 async def create_supplier(
     payload: SupplierCreate,
@@ -1359,30 +1428,12 @@ async def create_supplier(
     # ==================================================
     # Duplicate Check
     # ==================================================
-    conditions = []
-
-    if gst_number:
-        conditions.append(Supplier.gst_number == gst_number)
-
-    if phone_email:
-        conditions.append(Supplier.phone_email == phone_email)
-
-    existing = None
-
-    if conditions:
-        existing = await db.scalar(
-            select(Supplier).where(
-                Supplier.is_deleted.is_(False),
-                Supplier.company_id == current_user.company_id,
-                or_(*conditions),
-            )
-        )
-
-    if existing:
-        raise HTTPException(
-            status_code=400,
-            detail="Supplier with same GST or phone/email already exists",
-        )
+    await _ensure_unique_supplier_fields(
+        db,
+        company_id=current_user.company_id,
+        gst_number=gst_number,
+        phone_email=phone_email,
+    )
 
     # Create supplier
     supplier = Supplier(
@@ -1399,12 +1450,9 @@ async def create_supplier(
         await db.commit()
         await db.refresh(supplier)
 
-    except IntegrityError:
+    except IntegrityError as exc:
         await db.rollback()
-        raise HTTPException(
-            status_code=400,
-            detail="Duplicate supplier",
-        )
+        _raise_supplier_integrity_error(exc, gst_number=gst_number, phone_email=phone_email)
 
     return SupplierOut.model_validate(supplier)
 
@@ -1504,30 +1552,13 @@ async def update_supplier(
             )
 
     # ================= DUPLICATE CHECK =================
-
-    duplicate_conditions = []
-
-    if new_gst:
-        duplicate_conditions.append(Supplier.gst_number == new_gst)
-
-    if new_phone_email:
-        duplicate_conditions.append(Supplier.phone_email == new_phone_email)
-
-    if duplicate_conditions:
-
-        existing = await db.scalar(
-            select(Supplier).where(
-                Supplier.id != supplier_id,
-                Supplier.is_deleted == False,
-                or_(*duplicate_conditions),
-            )
-        )
-
-        if existing:
-            raise HTTPException(
-                status_code=400,
-                detail="GST number or phone/email already exists",
-            )
+    await _ensure_unique_supplier_fields(
+        db,
+        company_id=supplier.company_id,
+        gst_number=new_gst,
+        phone_email=new_phone_email,
+        exclude_supplier_id=supplier_id,
+    )
 
     # ================= UPDATE =================
 
@@ -1541,13 +1572,9 @@ async def update_supplier(
         await db.commit()
         await db.refresh(supplier)
 
-    except IntegrityError:
+    except IntegrityError as exc:
         await db.rollback()
-
-        raise HTTPException(
-            status_code=400,
-            detail="Duplicate supplier",
-        )
+        _raise_supplier_integrity_error(exc, gst_number=new_gst, phone_email=new_phone_email)
 
     return SupplierOut.model_validate(supplier)
 

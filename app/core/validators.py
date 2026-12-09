@@ -10,6 +10,20 @@ from fastapi import (
 
 # ================= CREATE USER =================
 
+GST_NUMBER_PATTERN = r"\d{2}[A-Z]{5}\d{4}[A-Z]\d[Z][A-Z\d]"
+
+
+def normalize_and_validate_gst(v):
+    """Normalizes an optional Indian GSTIN string and validates its 15-character format."""
+    if v is None:
+        return None
+    cleaned = str(v).strip().upper()
+    if not cleaned:
+        return None
+    if not re.fullmatch(GST_NUMBER_PATTERN, cleaned):
+        raise ValueError("Invalid GST number format")
+    return cleaned
+
 
 def validate_pan(v):
     if v is None:

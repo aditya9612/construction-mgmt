@@ -1,6 +1,7 @@
 from decimal import Decimal
 from typing import Optional
 from datetime import datetime
+from app.core.validators import normalize_and_validate_gst
 from app.models.boq import BOQ
 import re
 from typing import List, Optional
@@ -398,19 +399,7 @@ class SupplierCreate(BaseSchema):
 
     @field_validator("gst_number")
     def validate_gst(cls, v):
-
-        if v is None:
-            return v
-
-        v = v.strip().upper()
-
-        if not re.fullmatch(
-            r"\d{2}[A-Z]{5}\d{4}[A-Z]\d[Z][A-Z\d]",
-            v,
-        ):
-            raise ValueError("Invalid GST number format")
-
-        return v
+        return normalize_and_validate_gst(v)
 
     @field_validator("address")
     def validate_address(cls, v):
@@ -437,6 +426,10 @@ class SupplierUpdate(BaseSchema):
     phone_email: Optional[str] = Field(None, max_length=100)
     gst_number: Optional[str] = Field(None, max_length=20)
     address: Optional[str] = Field(None, max_length=255)
+
+    @field_validator("gst_number")
+    def validate_gst(cls, v):
+        return normalize_and_validate_gst(v)
 
 
 # ================= PURCHASE ORDER =================

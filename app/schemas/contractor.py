@@ -2,6 +2,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Optional
 from decimal import Decimal
 
+from app.core.validators import normalize_and_validate_gst
+
 
 class ContractorBase(BaseModel):
     name: str = Field(..., min_length=1)
@@ -21,6 +23,10 @@ class ContractorBase(BaseModel):
             raise ValueError("Invalid phone number")
         return v
 
+    @field_validator("gst_number")
+    def validate_gst(cls, v):
+        return normalize_and_validate_gst(v)
+
 
 class ContractorCreate(ContractorBase):
     pass
@@ -36,6 +42,10 @@ class ContractorUpdate(BaseModel):
     total_work_assigned: Optional[Decimal] = Field(default=None, ge=0)
 
     bank_details: Optional[str] = None
+
+    @field_validator("gst_number")
+    def validate_gst(cls, v):
+        return normalize_and_validate_gst(v)
 
 
 class ContractorOut(BaseModel):
