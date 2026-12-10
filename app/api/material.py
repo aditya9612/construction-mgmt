@@ -5770,8 +5770,9 @@ async def price_history(
 
 @router.get(
     "/bulk-upload/template",
-    summary="Download Bulk Material Upload Template",
-    description="Generates and downloads a standardized template (.xlsx or .csv) for bulk material upload.",
+    deprecated=True,
+    summary="[DEPRECATED] Download Bulk Material Upload Template",
+    description="Deprecated legacy route. Use GET /api/v1/master/materials/bulk-upload/template for Material Master catalog or Direct Inward GRN (POST /api/v1/inward/grn/create + qc-post) for opening stock.",
 )
 async def download_bulk_material_template(
     format: str = Query("xlsx", pattern="^(xlsx|csv)$"),
@@ -5788,8 +5789,9 @@ async def download_bulk_material_template(
 @router.post(
     "/bulk-upload/preview",
     response_model=BulkMaterialPreviewResponse,
-    summary="Preview and Validate Bulk Material Upload",
-    description="Parses and validates an uploaded Excel or CSV file without writing to the database. Returns row-by-row validation results and an import token if valid.",
+    deprecated=True,
+    summary="[DEPRECATED] Preview and Validate Bulk Material Upload",
+    description="Deprecated legacy route. Use POST /api/v1/master/materials/bulk-upload for Material Master catalog or Direct Inward GRN (POST /api/v1/inward/grn/create + qc-post) for opening stock.",
 )
 async def preview_bulk_material_upload(
     file: UploadFile = File(...),
@@ -5845,8 +5847,9 @@ async def preview_bulk_material_upload(
     "/bulk-upload/commit",
     response_model=BulkMaterialCommitResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Commit Validated Bulk Material Upload",
-    description="Commits a previously previewed and validated bulk material upload using the secure import token.",
+    deprecated=True,
+    summary="[DEPRECATED] Commit Validated Bulk Material Upload",
+    description="Deprecated legacy route. Use POST /api/v1/master/materials/bulk-upload for Material Master catalog or Direct Inward GRN (POST /api/v1/inward/grn/create + qc-post) for opening stock.",
 )
 async def commit_bulk_material_upload(
     payload: BulkMaterialCommitRequest,
@@ -5881,8 +5884,9 @@ async def commit_bulk_material_upload(
     "/bulk-upload",
     response_model=BulkMaterialCommitResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Direct Atomic Bulk Material Upload",
-    description="Directly uploads, validates, and imports materials in a single atomic transaction. Fails if any row has an error.",
+    deprecated=True,
+    summary="[DEPRECATED] Direct Atomic Bulk Material Upload",
+    description="Deprecated legacy route. Use POST /api/v1/master/materials/bulk-upload (or /bulk) for Material Master catalog and Direct Inward GRN (POST /api/v1/inward/grn/create + qc-post) for opening stock.",
 )
 async def direct_bulk_material_upload(
     file: UploadFile = File(...),

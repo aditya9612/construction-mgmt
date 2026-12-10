@@ -1,6 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy import select, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 from typing import Optional, List
 
 from app.db.session import get_db_session
@@ -22,6 +23,11 @@ from app.schemas.material import MaterialSupplierOut
 from app.models.user import User, UserRole
 
 from app.cache import redis as r
+from app.services.bulk_master_material_service import (
+    bulk_create_material_masters,
+    generate_master_material_upload_template,
+    parse_master_material_file,
+)
 
 router = APIRouter(prefix="/master", tags=["Master Data"])
 
@@ -792,6 +798,89 @@ async def get_suppliers_for_material_master(
         )
         for sm, sup in rows
     ]
+
+
+# ===================== BULK MATERIAL MASTER =====================
+
+
+@router.get(
+    "/materials/bulk-upload/template",
+    summary="Download Bulk Material Master Upload Template",
+    description="Generates and downloads a standardized template (.xlsx or .csv) for bulk Material Master upload, including active reference units.",
+)
+async def download_bulk_master_material_template(
+    format: str = Query("xlsx", pattern="^(xlsx|csv)$"),
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_active_user),
+):
+    units_res = await db.execute(
+        select(m.Unit).where(m.Unit.is_active == True).order_by(m.Unit.name)
+    )
+    units = units_res.scalars().all()
+    content, filename, media_type = generate_master_material_upload_template(
+        file_format=format,
+        units=units,
+    )
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+@router.post(
+    "/materials/bulk-upload",
+    response_model=s.MaterialMasterBulkResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Bulk Upload Material Master via Excel or CSV",
+    description="Uploads an .xlsx or .csv file to validate and create multiple Material Master items atomically.",
+)
+async def bulk_upload_material_master(
+    file: UploadFile = File(...),
+    skip_duplicates: bool = Query(
+        False,
+        description="If true, skips materials whose names already exist in Material Master instead of failing the batch.",
+    ),
+    db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
+    current_user: User = Depends(admin_required),
+):
+    content = await file.read()
+    raw_rows = await run_in_threadpool(
+        parse_master_material_file,
+        content=content,
+        filename=file.filename or "",
+    )
+    return await bulk_create_material_masters(
+        db=db,
+        current_user=current_user,
+        raw_items=raw_rows,
+        skip_duplicates=skip_duplicates,
+        redis=redis,
+    )
+
+
+@router.post(
+    "/materials/bulk",
+    response_model=s.MaterialMasterBulkResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Bulk Create Material Master Items (JSON)",
+    description="Creates multiple Material Master items in a single atomic request from a JSON array.",
+)
+async def bulk_create_material_master_json(
+    payload: s.MaterialMasterBulkCreate,
+    db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
+    current_user: User = Depends(admin_required),
+):
+    raw_items = [item.model_dump() for item in payload.items]
+    return await bulk_create_material_masters(
+        db=db,
+        current_user=current_user,
+        raw_items=raw_items,
+        skip_duplicates=payload.skip_duplicates,
+        redis=redis,
+    )
 
 
 # ===================== CREATE MATERIAL MASTER =====================
