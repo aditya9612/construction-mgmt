@@ -4,13 +4,31 @@ Provides row-locked sequence allocation across concurrent transactions,
 multiple application workers, and separate worker processes.
 """
 
-from typing import List
+from typing import Dict, List, Tuple, Type
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.daily_stock import DailyStockReconciliation
+from app.models.inventory import GoodsReceiptNote, MaterialIssue
+from app.models.material import Material, PurchaseOrder
 from app.models.sequence import BusinessSequence
-from app.models.material import Material
 from app.core.logger import logger
+
+
+# Maps business sequence prefix -> (table_name, column_name, ORM model, ORM column attr)
+_SEQUENCE_SOURCES: Dict[str, Tuple[str, str, Type, object]] = {
+    "MAT": ("materials", "material_code", Material, Material.material_code),
+    "PO": ("purchase_orders", "po_number", PurchaseOrder, PurchaseOrder.po_number),
+    "GRN": ("goods_receipt_notes", "grn_number", GoodsReceiptNote, GoodsReceiptNote.grn_number),
+    "MIN": ("material_issues", "issue_number", MaterialIssue, MaterialIssue.issue_number),
+    "MRN": ("material_issues", "issue_number", MaterialIssue, MaterialIssue.issue_number),
+    "DSR": (
+        "daily_stock_reconciliation",
+        "reconciliation_number",
+        DailyStockReconciliation,
+        DailyStockReconciliation.reconciliation_number,
+    ),
+}
 
 
 async def _get_max_existing_material_number(
@@ -18,28 +36,30 @@ async def _get_max_existing_material_number(
     prefix: str = "MAT",
 ) -> int:
     """
-    Safely queries the highest integer suffix for standard codes matching f'^{prefix}[0-9]+$'.
-    Ignores non-standard, malformed, or hyphenated codes.
-    Uses MySQL REGEXP when available with a dialect-agnostic Python fallback.
+    Safely queries the highest integer suffix for standard codes matching f'^{prefix}[0-9]+$'
+    from the authoritative table for `prefix`. Ignores non-standard, malformed, or hyphenated codes.
     """
+    table_name, col_name, _model, col_attr = _SEQUENCE_SOURCES.get(
+        prefix,
+        ("materials", "material_code", Material, Material.material_code),
+    )
+
     try:
         stmt = text(
-            f"SELECT IFNULL(MAX(CAST(SUBSTRING(material_code, {len(prefix) + 1}) AS UNSIGNED)), 0) "
-            f"FROM materials WHERE material_code REGEXP '^{prefix}[0-9]+$'"
+            f"SELECT IFNULL(MAX(CAST(SUBSTRING({col_name}, {len(prefix) + 1}) AS UNSIGNED)), 0) "
+            f"FROM {table_name} WHERE {col_name} REGEXP :pattern"
         )
-        res = await db.execute(stmt)
+        res = await db.execute(stmt, {"pattern": f"^{prefix}[0-9]+$"})
         val = res.scalar()
         if val is not None:
             return int(val)
     except Exception as e:
         logger.warning(
-            f"Database REGEXP query failed for prefix '{prefix}', using fallback: {e}"
+            f"Database REGEXP query failed for prefix '{prefix}' on {table_name}.{col_name}, using fallback: {e}"
         )
 
     # Dialect-agnostic fallback
-    stmt_fallback = select(Material.material_code).where(
-        Material.material_code.like(f"{prefix}%")
-    )
+    stmt_fallback = select(col_attr).where(col_attr.like(f"{prefix}%"))
     res_fallback = await db.execute(stmt_fallback)
     max_num = 0
     for code in res_fallback.scalars().all():
@@ -84,15 +104,14 @@ async def allocate_material_codes(
 
     # 2. Self-healing initialization if row is not yet present (e.g. in test DB)
     if seq is None:
-        max_existing = await _get_max_existing_material_number(db, prefix)
         try:
             await db.execute(
                 text(
                     "INSERT INTO business_sequences (sequence_name, current_value) "
-                    "VALUES (:seq_name, :init_val) "
+                    "VALUES (:seq_name, 0) "
                     "ON DUPLICATE KEY UPDATE current_value = current_value"
                 ),
-                {"seq_name": prefix, "init_val": max_existing},
+                {"seq_name": prefix},
             )
             await db.flush()
         except Exception as e:
@@ -106,10 +125,12 @@ async def allocate_material_codes(
         )
         seq = result.scalar_one()
 
-    # 3. Double-check: ensure current_value is at least the highest existing in table
-    # This guards against manual out-of-band insertions into materials table
-    start_num = seq.current_value + 1
-    end_num = seq.current_value + count
+    # 3. Ensure current_value is at least the highest existing in target table
+    # This guards against lagging sequences or manual out-of-band insertions.
+    max_existing = await _get_max_existing_material_number(db, prefix)
+    base_val = max(seq.current_value, max_existing)
+    start_num = base_val + 1
+    end_num = base_val + count
     seq.current_value = end_num
 
     await db.flush()

@@ -18,6 +18,19 @@ from app.services.notification_service import create_notification, notify_compan
 from app.utils.helpers import AppError, NotFoundError
 
 
+_PLACEHOLDER_PO_NUMBERS = {"null", "none", "undefined", "string"}
+
+
+def _normalize_custom_po_number(raw: Optional[str]) -> Optional[str]:
+    """Treat blank or Swagger placeholder strings ('null', 'string', etc.) as omitted."""
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned or cleaned.lower() in _PLACEHOLDER_PO_NUMBERS:
+        return None
+    return cleaned
+
+
 async def generate_po_number(db: AsyncSession) -> str:
     """Generates an atomic unique PO number using BusinessSequence."""
     return await allocate_material_code(db, prefix="PO", padding=5)
@@ -443,8 +456,15 @@ async def create_purchase_order(
         db, effective_company_id, project_id, supplier_id, items
     )
 
+    po_number = _normalize_custom_po_number(po_number)
     if not po_number:
         po_number = await generate_po_number(db)
+    else:
+        existing_po = await db.scalar(
+            select(PurchaseOrder.id).where(PurchaseOrder.po_number == po_number)
+        )
+        if existing_po:
+            raise AppError(status_code=400, message=f"PO number '{po_number}' already exists")
 
     clean_overrun_reason = overrun_reason.strip() if overrun_reason and overrun_reason.strip() else None
     is_overrun = False
@@ -527,7 +547,7 @@ async def create_bulk_purchase_orders(
         combined_amount += tot_amt
         combined_items.extend(v_items)
 
-        raw_po_num = (grp.get("po_number") or "").strip() or None
+        raw_po_num = _normalize_custom_po_number(grp.get("po_number"))
         if raw_po_num:
             if raw_po_num in custom_po_numbers:
                 raise AppError(
