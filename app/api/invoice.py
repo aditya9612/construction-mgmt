@@ -39,6 +39,7 @@ from app.models.owner import Owner, OwnerTransaction
 from app.models.project import Project, ProjectMember, Task
 from app.models.quotation import QuotationMaster, QuotationStatus
 from app.models.user import User, ActivityLog, UserAttendance, UserRole
+from app.schemas.work_update import SortOrder
 import app.schemas.invoice as s
 from app.schemas.invoice import (
     AnalyticsSummaryOut,
@@ -399,10 +400,43 @@ async def create_invoice_from_quotation(
 # ------------------ 3. LIST INVOICES ------------------
 
 
+_INVOICE_SORT_COLUMNS = {
+    s.InvoiceSortBy.ID.value: Invoice.id,
+    s.InvoiceSortBy.INVOICE_DATE.value: Invoice.invoice_date,
+    s.InvoiceSortBy.CREATED_AT.value: Invoice.created_at,
+    s.InvoiceSortBy.UPDATED_AT.value: Invoice.updated_at,
+    s.InvoiceSortBy.TOTAL_AMOUNT.value: Invoice.total_amount,
+    s.InvoiceSortBy.PENDING_AMOUNT.value: Invoice.pending_amount,
+}
+
+
+def _apply_invoice_sort(
+    stmt,
+    sort_by: s.InvoiceSortBy,
+    sort_order: SortOrder,
+):
+    """Apply deterministic invoice ordering with Invoice.id tiebreaker."""
+    col = _INVOICE_SORT_COLUMNS[sort_by.value]
+    is_asc = sort_order == SortOrder.ASC
+    primary = col.asc() if is_asc else col.desc()
+    if col is Invoice.id:
+        return stmt.order_by(primary)
+    tiebreaker = Invoice.id.asc() if is_asc else Invoice.id.desc()
+    return stmt.order_by(primary, tiebreaker)
+
+
 @router.get("", response_model=list[InvoiceOut])
 async def list_invoices(
     status_filter: Optional[InvoiceStatus] = Query(None, alias="status"),
     pending_only: bool = Query(False),
+    sort_by: s.InvoiceSortBy = Query(
+        s.InvoiceSortBy.ID,
+        description="Field to sort invoices by (default: id)",
+    ),
+    sort_order: SortOrder = Query(
+        SortOrder.DESC,
+        description="Sort direction: asc (oldest/lowest first) or desc (newest/highest first)",
+    ),
     limit: Optional[int] = Query(None, ge=1, le=500),
     offset: Optional[int] = Query(None, ge=0),
     db: AsyncSession = Depends(get_db_session),
@@ -416,7 +450,7 @@ async def list_invoices(
         stmt = stmt.where(Invoice.pending_amount > 0)
     if status_filter is not None:
         stmt = stmt.where(Invoice.status == status_filter)
-    stmt = stmt.order_by(Invoice.id.desc())
+    stmt = _apply_invoice_sort(stmt, sort_by, sort_order)
     if limit is not None:
         stmt = stmt.limit(limit)
     if offset is not None:
