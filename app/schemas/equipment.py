@@ -645,7 +645,6 @@ class EquipmentRentalUpdate(BaseSchema):
 
     billing_mode: Optional[RentalBillingMode] = None
 
-    start_date: Optional[date] = None
     expected_end_date: Optional[date] = None
     actual_return_date: Optional[date] = None
     is_received: bool = False

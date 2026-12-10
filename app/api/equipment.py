@@ -3979,11 +3979,48 @@ async def update_rental(
                 detail=f"Unsupported field '{field}' for equipment rental update",
             )
 
-    if rental.end_date and rental.end_date < date.today():
+    if rental.is_completed or (rental.end_date and rental.end_date < date.today()):
         raise HTTPException(
             status_code=400,
             detail="Completed rental cannot be updated",
         )
+
+    for non_null_field in ("start_date", "rental_cost", "client_name"):
+        if non_null_field in update_data and update_data[non_null_field] is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"'{non_null_field}' cannot be null",
+            )
+
+    if "client_id" in update_data and update_data["client_id"] is not None:
+        client = await db.get(User, update_data["client_id"])
+        if not client:
+            raise HTTPException(status_code=400, detail="Client not found")
+        if client.company_id and current_user.company_id and client.company_id != current_user.company_id:
+            raise HTTPException(status_code=400, detail="Client does not belong to your company")
+
+    if "project_id" in update_data and update_data["project_id"] is not None:
+        await assert_project_access(
+            db, project_id=update_data["project_id"], current_user=current_user
+        )
+
+    prospective_project_id = update_data.get("project_id", rental.project_id)
+    if "boq_item_id" in update_data and update_data["boq_item_id"] is not None:
+        new_boq = await db.get(BOQ, update_data["boq_item_id"])
+        if not new_boq:
+            raise HTTPException(status_code=404, detail="BOQ item not found")
+        if prospective_project_id and new_boq.project_id != prospective_project_id:
+            raise HTTPException(
+                status_code=400,
+                detail="BOQ item does not belong to project",
+            )
+    elif rental.boq_item_id is not None and "project_id" in update_data:
+        existing_boq = await db.get(BOQ, rental.boq_item_id)
+        if existing_boq and prospective_project_id and existing_boq.project_id != prospective_project_id:
+            raise HTTPException(
+                status_code=400,
+                detail="BOQ item does not belong to project",
+            )
 
     prospective_start = update_data.get(
         "start_date",
@@ -4121,12 +4158,15 @@ async def update_rental(
         start_date=rental.start_date,
         end_date=rental.end_date,
         rental_cost=float(rental.rental_cost),
+        client_id=rental.client_id,
+        invoice_id=rental.invoice_id,
         client_name=rental.client_name,
         notes=rental.notes,
         created_at=rental.created_at,
         status=rental_status,
         duration=duration,
         per_day_cost=per_day_cost_val,
+        is_completed=rental.is_completed,
         billing_mode=rental.billing_mode.value if rental.billing_mode else None,
     )
 
