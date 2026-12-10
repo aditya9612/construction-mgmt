@@ -3,7 +3,7 @@ from app.schemas.base import PaginatedResponse, PaginationMeta
 from app.schemas.accountant import FixedAssetOut
 from decimal import Decimal
 from datetime import date, datetime
-from typing import Optional
+from typing import List, Optional
 
 from fastapi.responses import FileResponse, StreamingResponse
 from app.models.accountant import RedevelopmentOffer
@@ -23,6 +23,9 @@ from app.schemas.accountant import (
     JournalEntryCreate,
     PayablePaymentRequest,
     ReceiptCreate,
+    ReceiptCreateOut,
+    ReceiptOut,
+    ReceiptSummaryOut,
     BankTransactionCreate, BankTransactionOut,
     FundTransferCreate, FundTransferOut,
     GSTReturnCreate, GSTReturnOut, GSTReturnUpdate,
@@ -571,19 +574,29 @@ async def import_accounts(
         name_idx = 0
         code_idx = 1
         type_idx = 2
-        parent_idx = 3
+        parent_idx: Optional[int] = None
 
         header_clean = [h.strip().lower().lstrip("\ufeff") for h in header]
+        parent_header_names = (
+            "parent account",
+            "parent_account",
+            "parent_id",
+            "parentid",
+            "parent",
+        )
+        for p_hdr in parent_header_names:
+            if p_hdr in header_clean:
+                parent_idx = header_clean.index(p_hdr)
+                break
+
         if "account code" in header_clean and "account name" in header_clean:
             code_idx = header_clean.index("account code")
             name_idx = header_clean.index("account name")
             type_idx = header_clean.index("type") if "type" in header_clean else 2
-            parent_idx = header_clean.index("parent account") if "parent account" in header_clean else (header_clean.index("parent_id") if "parent_id" in header_clean else 3)
         elif "name" in header_clean and "code" in header_clean:
             name_idx = header_clean.index("name")
             code_idx = header_clean.index("code")
             type_idx = header_clean.index("type") if "type" in header_clean else 2
-            parent_idx = header_clean.index("parent_id") if "parent_id" in header_clean else (header_clean.index("parentid") if "parentid" in header_clean else 3)
         else:
             raise HTTPException(
                 status_code=400,
@@ -591,16 +604,10 @@ async def import_accounts(
             )
 
         rows_data = []
-        codes_to_check = set()
         for i, parts in enumerate(reader, start=2):
             if not parts or not any(p.strip() for p in parts):
                 continue
             rows_data.append((i, parts))
-            req_len = max(name_idx, code_idx, type_idx) + 1
-            if len(parts) >= req_len:
-                code_val = parts[code_idx].strip()
-                if code_val:
-                    codes_to_check.add(code_val)
 
         if not rows_data:
             return {
@@ -609,15 +616,32 @@ async def import_accounts(
                 "message": "Import failed due to errors"
             }
 
-        existing_codes = set()
-        if codes_to_check:
-            existing_accounts = await db.scalars(
-                select(Account.code).where(
-                    Account.code.in_(codes_to_check),
-                    Account.company_id == current_user.company_id
-                )
+        company_accounts = (
+            await db.scalars(
+                select(Account).where(Account.company_id == current_user.company_id)
             )
-            existing_codes = set(existing_accounts.all())
+        ).all()
+        existing_codes = {acc.code for acc in company_accounts}
+        existing_parent_ids = {acc.id for acc in company_accounts}
+        existing_parent_names: dict[str, int] = {}
+        for acc in company_accounts:
+            clean_acc_name = (
+                acc.name.replace(" [Inactive]", "")
+                if acc.name and acc.name.endswith(" [Inactive]")
+                else (acc.name or "")
+            ).strip().lower()
+            if clean_acc_name and clean_acc_name not in existing_parent_names:
+                existing_parent_names[clean_acc_name] = acc.id
+
+        _null_parent_placeholders = {
+            "null",
+            "none",
+            "nil",
+            "n/a",
+            "na",
+            "undefined",
+            "-",
+        }
 
         seen_file_codes = set()
         accounts_to_create = []
@@ -631,13 +655,23 @@ async def import_accounts(
             name = parts[name_idx].strip()
             code = parts[code_idx].strip()
             type_str = parts[type_idx].strip()
-            parent_id_str = parts[parent_idx].strip() if len(parts) > parent_idx and parts[parent_idx].strip() else None
+            parent_id_str = (
+                parts[parent_idx].strip()
+                if parent_idx is not None and len(parts) > parent_idx and parts[parent_idx].strip()
+                else None
+            )
 
             if not name:
                 errors.append(f"Line {i}: Account name cannot be empty")
                 continue
+            if len(name) > 100:
+                errors.append(f"Line {i}: Account name cannot exceed 100 characters")
+                continue
             if not code:
                 errors.append(f"Line {i}: Account code cannot be empty")
+                continue
+            if len(code) > 20:
+                errors.append(f"Line {i}: Account code cannot exceed 20 characters")
                 continue
 
             type_clean = type_str.lower()
@@ -662,12 +696,22 @@ async def import_accounts(
             seen_file_codes.add(code)
 
             parent_id = None
-            if parent_id_str:
+            if parent_id_str and parent_id_str.lower() not in _null_parent_placeholders:
                 try:
-                    parent_id = int(parent_id_str)
+                    parsed_parent_id = int(parent_id_str)
                 except ValueError:
-                    errors.append(f"Line {i}: Invalid parent ID '{parent_id_str}'")
-                    continue
+                    matched_id = existing_parent_names.get(parent_id_str.lower())
+                    if matched_id is None:
+                        errors.append(f"Line {i}: Invalid parent ID '{parent_id_str}'")
+                        continue
+                    parent_id = matched_id
+                else:
+                    if parsed_parent_id <= 0 or parsed_parent_id not in existing_parent_ids:
+                        errors.append(
+                            f"Line {i}: Parent account ID '{parent_id_str}' not found in company"
+                        )
+                        continue
+                    parent_id = parsed_parent_id
 
             acc = Account(
                 name=name,
@@ -880,7 +924,19 @@ async def get_account_ledger(
         
     return ledger
 
-@router.post("/receipts")
+async def _get_scoped_project_or_404(
+    db: AsyncSession,
+    project_id: int,
+    company_id: Optional[int],
+) -> Project:
+    """Return Project if it exists and belongs to the caller's company scope."""
+    project = await db.get(Project, project_id)
+    if not project or (company_id is not None and project.company_id != company_id):
+        raise NotFoundError("Project not found")
+    return project
+
+
+@router.post("/receipts", response_model=ReceiptCreateOut)
 async def create_receipt(
     payload: ReceiptCreate,
     current_user: User = Depends(require_roles(ACCOUNTANT_WRITE_ROLES)),
@@ -889,60 +945,151 @@ async def create_receipt(
     if payload.amount <= 0:
         raise ValidationError("Invalid amount")
 
+    company_id = _resolve_tenant_company_id(current_user)
+    project = await _get_scoped_project_or_404(db, payload.project_id, company_id)
+
+    mode_val = payload.mode.value if hasattr(payload.mode, "value") else str(payload.mode)
+
     txn = Transaction(
         project_id=payload.project_id,
         invoice_id=None,
         type="receipt",
         amount=payload.amount,
-        mode=payload.mode,
+        mode=mode_val,
         reference=payload.reference,
         created_by=current_user.id,
     )
 
     db.add(txn)
     await db.commit()
+    await db.refresh(txn)
 
-    return {
-        "message": "Receipt recorded",
-        "amount": float(payload.amount),
-    }
+    return ReceiptCreateOut(
+        message="Receipt recorded",
+        id=txn.id,
+        project_id=txn.project_id,
+        project_name=project.project_name,
+        type=txn.type,
+        amount=float(txn.amount),
+        mode=txn.mode,
+        reference=txn.reference,
+        created_by=txn.created_by,
+        created_at=txn.created_at,
+    )
 
 
-@router.get("/receipts")
+def _to_receipt_out(txn: Transaction, project_name: Optional[str]) -> ReceiptOut:
+    """Serialize Transaction receipt row with its owning project_name."""
+    return ReceiptOut(
+        id=txn.id,
+        project_id=txn.project_id,
+        project_name=project_name,
+        invoice_id=txn.invoice_id,
+        vendor_bill_id=txn.vendor_bill_id,
+        journal_entry_id=txn.journal_entry_id,
+        type=txn.type,
+        amount=float(txn.amount),
+        mode=txn.mode.value if hasattr(txn.mode, "value") else str(txn.mode),
+        reference=txn.reference,
+        linked_to=txn.linked_to,
+        created_by=txn.created_by,
+        created_at=txn.created_at,
+        updated_at=txn.updated_at,
+    )
+
+
+async def _get_scoped_receipt_or_404(
+    db: AsyncSession,
+    receipt_id: int,
+    company_id: Optional[int],
+) -> tuple[Transaction, Optional[str]]:
+    """Fetch a receipt transaction enforced within the caller's company scope."""
+    stmt = (
+        select(Transaction, Project.project_name)
+        .join(Project, Project.id == Transaction.project_id)
+        .where(
+            Transaction.id == receipt_id,
+            Transaction.type == "receipt",
+        )
+    )
+    if company_id is not None:
+        stmt = stmt.where(Project.company_id == company_id)
+
+    row = (await db.execute(stmt)).first()
+    if not row:
+        raise NotFoundError("Receipt not found")
+    return row[0], row[1]
+
+
+@router.get("/receipts", response_model=List[ReceiptOut])
 async def list_receipts(
+    project_id: Optional[int] = Query(None, gt=0),
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session),
 ):
-    rows = (
-        (await db.execute(select(Transaction).where(Transaction.type == "receipt")))
-        .scalars()
-        .all()
+    company_id = _resolve_tenant_company_id(current_user)
+    if project_id is not None:
+        await _get_scoped_project_or_404(db, project_id, company_id)
+
+    stmt = (
+        select(Transaction, Project.project_name)
+        .join(Project, Project.id == Transaction.project_id)
+        .where(Transaction.type == "receipt")
     )
+    if company_id is not None:
+        stmt = stmt.where(Project.company_id == company_id)
+    if project_id is not None:
+        stmt = stmt.where(Transaction.project_id == project_id)
 
-    return rows
+    stmt = stmt.order_by(Transaction.id.desc())
+    rows = (await db.execute(stmt)).all()
+    return [_to_receipt_out(txn, project_name) for txn, project_name in rows]
 
 
-@router.get("/receipts/summary")
+@router.get("/receipts/summary", response_model=ReceiptSummaryOut)
 async def receipt_summary(
+    project_id: Optional[int] = Query(None, gt=0),
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session),
 ):
-    total = await db.scalar(
-        select(func.sum(Transaction.amount)).where(Transaction.type == "receipt")
+    company_id = _resolve_tenant_company_id(current_user)
+    if project_id is not None:
+        await _get_scoped_project_or_404(db, project_id, company_id)
+
+    stmt = (
+        select(
+            func.count(Transaction.id),
+            func.sum(Transaction.amount),
+        )
+        .select_from(Transaction)
+        .join(Project, Project.id == Transaction.project_id)
+        .where(Transaction.type == "receipt")
+    )
+    if company_id is not None:
+        stmt = stmt.where(Project.company_id == company_id)
+    if project_id is not None:
+        stmt = stmt.where(Transaction.project_id == project_id)
+
+    row = (await db.execute(stmt)).first()
+    total_count = int(row[0] or 0) if row else 0
+    total_amount = float(row[1] or 0) if row else 0.0
+    return ReceiptSummaryOut(
+        total_receipts=total_amount,
+        total_count=total_count,
+        total_amount=total_amount,
     )
 
-    return {"total_receipts": float(total or 0)}
 
-@router.get("/receipts/{id}")
+@router.get("/receipts/{id}", response_model=ReceiptOut)
 async def get_receipt(
     id: int,
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session),
 ):
-    txn = await db.get(Transaction, id)
-    if not txn or txn.type != "receipt":
-        raise NotFoundError("Receipt not found")
-    return txn
+    company_id = _resolve_tenant_company_id(current_user)
+    txn, project_name = await _get_scoped_receipt_or_404(db, id, company_id)
+    return _to_receipt_out(txn, project_name)
+
 
 @router.post("/receipts/{id}/reverse")
 async def reverse_receipt(
@@ -950,9 +1097,8 @@ async def reverse_receipt(
     current_user: User = Depends(require_roles(ACCOUNTANT_WRITE_ROLES)),
     db: AsyncSession = Depends(get_db_session),
 ):
-    txn = await db.get(Transaction, id)
-    if not txn or txn.type != "receipt":
-        raise NotFoundError("Receipt not found")
+    company_id = _resolve_tenant_company_id(current_user)
+    txn, _ = await _get_scoped_receipt_or_404(db, id, company_id)
 
     if txn.reference and txn.reference.startswith("REV-"):
         raise ValidationError("Cannot reverse a reversal transaction")
@@ -2038,7 +2184,7 @@ async def create_journal_entry(
     return {"message": "Journal entry created"}
 
 
-from typing import Optional
+from typing import List, Optional
 from sqlalchemy import func
 from app.schemas.journal import JournalEntryExtendedOut
 

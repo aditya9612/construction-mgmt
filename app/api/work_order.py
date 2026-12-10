@@ -196,6 +196,17 @@ async def get_work_order(
 # ================================================================
 
 
+_ALLOWED_WORK_ORDER_STATUSES = {
+    "assigned": "Assigned",
+    "in progress": "In Progress",
+    "in_progress": "In Progress",
+    "completed": "Completed",
+    "on hold": "On Hold",
+    "on_hold": "On Hold",
+    "cancelled": "Cancelled",
+}
+
+
 @router.put("/{id}", response_model=WorkOrderOut)
 async def update_work_order(
     id: int,
@@ -217,6 +228,26 @@ async def update_work_order(
     )
 
     data = payload.model_dump(exclude_unset=True)
+    prev_status = obj.status
+    status_provided = "status" in data
+    requested_status: str | None = None
+
+    if status_provided:
+        raw_status = data.pop("status")
+        if raw_status is None or not str(raw_status).strip():
+            raise ValidationError("Status cannot be empty")
+        normalized_key = str(raw_status).strip().lower()
+        if normalized_key not in _ALLOWED_WORK_ORDER_STATUSES:
+            allowed_labels = sorted(set(_ALLOWED_WORK_ORDER_STATUSES.values()))
+            raise ValidationError(
+                f"Invalid Work Order status '{raw_status}'. Allowed values: {', '.join(allowed_labels)}."
+            )
+        requested_status = _ALLOWED_WORK_ORDER_STATUSES[normalized_key]
+
+    if "work_description" in data:
+        if data["work_description"] is None or not str(data["work_description"]).strip():
+            raise ValidationError("Work description cannot be empty")
+        data["work_description"] = str(data["work_description"]).strip()
 
     # ==========================
     # Contractor Validation
@@ -246,22 +277,59 @@ async def update_work_order(
         setattr(obj, k, v)
 
     # ==========================
-    # Validations
+    # Numeric & Date Validations
     # ==========================
-    if (
-        obj.completed_quantity is not None
-        and obj.completed_quantity > obj.total_quantity
-    ):
+    if obj.total_quantity is None or obj.total_quantity <= 0:
+        raise ValidationError("Total quantity must be greater than 0")
+
+    if obj.rate is None or obj.rate <= 0:
+        raise ValidationError("Rate must be greater than 0")
+
+    completed_qty = (
+        obj.completed_quantity if obj.completed_quantity is not None else 0
+    )
+    if completed_qty < 0:
+        raise ValidationError("Completed quantity cannot be negative")
+
+    if completed_qty > obj.total_quantity:
         raise ValidationError("Completed quantity cannot exceed total quantity")
 
-    # ==========================
-    # Auto Status Update
-    # ==========================
-    if obj.completed_quantity == obj.total_quantity:
-        obj.status = "Completed"
+    obj.completed_quantity = completed_qty
 
-    elif obj.completed_quantity is not None and obj.completed_quantity > 0:
-        obj.status = "In Progress"
+    if obj.start_date and obj.end_date and obj.end_date < obj.start_date:
+        raise ValidationError("end_date cannot be earlier than start_date")
+
+    # ==========================
+    # Explicit & Auto Status Handling
+    # ==========================
+    if status_provided and requested_status is not None:
+        if requested_status == "Completed":
+            if completed_qty < obj.total_quantity:
+                raise ValidationError(
+                    f"Cannot update Work Order status to 'Completed': completed quantity ({completed_qty}) does not satisfy total quantity ({obj.total_quantity})."
+                )
+            obj.status = "Completed"
+        elif requested_status in ("On Hold", "Cancelled"):
+            obj.status = requested_status
+        elif requested_status != prev_status:
+            if requested_status == "Assigned" and completed_qty > 0:
+                raise ValidationError(
+                    f"Cannot change Work Order status to 'Assigned' when completed quantity ({completed_qty}) is greater than 0."
+                )
+            obj.status = requested_status
+        else:
+            # Form submitted existing status unchanged alongside quantity edits
+            if completed_qty == obj.total_quantity:
+                obj.status = "Completed"
+            elif completed_qty > 0:
+                obj.status = "In Progress"
+            else:
+                obj.status = requested_status
+    elif obj.status not in ("On Hold", "Cancelled"):
+        if completed_qty == obj.total_quantity:
+            obj.status = "Completed"
+        elif completed_qty > 0:
+            obj.status = "In Progress"
 
     # ==========================
     # Recalculate Amount

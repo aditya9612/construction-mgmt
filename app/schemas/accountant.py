@@ -78,6 +78,42 @@ class ReceiptCreate(BaseModel):
     reference: Optional[str] = None
 
 
+class ReceiptCreateOut(BaseModel):
+    message: str
+    id: int
+    project_id: int
+    project_name: Optional[str] = None
+    type: str
+    amount: float
+    mode: str
+    reference: Optional[str] = None
+    created_by: int
+    created_at: Optional[datetime] = None
+
+
+class ReceiptOut(BaseModel):
+    id: int
+    project_id: int
+    project_name: Optional[str] = None
+    invoice_id: Optional[int] = None
+    vendor_bill_id: Optional[int] = None
+    journal_entry_id: Optional[int] = None
+    type: str
+    amount: float
+    mode: str
+    reference: Optional[str] = None
+    linked_to: Optional[str] = None
+    created_by: int
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class ReceiptSummaryOut(BaseModel):
+    total_receipts: float
+    total_count: int
+    total_amount: float
+
+
 # ============================
 #  ACCOUNT (COA)
 # ============================
