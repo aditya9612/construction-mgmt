@@ -428,7 +428,7 @@ async def update_document(
     return out
 
 
-@router.delete("/{document_id}", status_code=204)
+@router.delete("/{document_id}", status_code=200)
 async def delete_document(
     document_id: int,
     current_user: User = Depends(require_permission("documents.delete")),
@@ -494,7 +494,7 @@ async def delete_document(
     await db.flush()
 
     await bump_cache_version(redis, VERSION_KEY)
-    return None
+    return {"message": "Document deleted successfully"}
 
 
 @router.get("/{document_id}/download")
