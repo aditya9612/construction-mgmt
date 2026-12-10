@@ -100,10 +100,12 @@ async def _get_invoice_or_404(
     invoice_id: int,
     current_user: User,
     for_update: bool = False,
-) -> tuple[Invoice, Project]:
-    """Resolve Invoice -> Project -> Company ownership chain and verify access.
+) -> tuple[Invoice, Optional[Project]]:
+    """Resolve Invoice -> optional Project -> Company ownership chain and verify access.
 
-    Masks foreign/nonexistent/inaccessible invoices as 404 Not Found.
+    Central/non-project invoices (e.g. central equipment rental invoices where project_id is None)
+    are authorized strictly by company ownership. Masks foreign/nonexistent/inaccessible invoices
+    as 404 Not Found.
     """
     stmt = select(Invoice).where(Invoice.id == invoice_id)
     if for_update:
@@ -116,6 +118,16 @@ async def _get_invoice_or_404(
     if not is_super and current_user.company_id is not None:
         if invoice.company_id is not None and invoice.company_id != current_user.company_id:
             raise NotFoundError("Invoice not found")
+
+    if invoice.project_id is None:
+        # Non-project invoices cannot pass project-membership checks; require explicit
+        # company match for all non-super-admin callers.
+        if not is_super and (
+            current_user.company_id is None
+            or invoice.company_id != current_user.company_id
+        ):
+            raise NotFoundError("Invoice not found")
+        return invoice, None
 
     try:
         project = await assert_project_access_masked(
@@ -589,18 +601,19 @@ async def mark_paid(
 
     remaining = invoice.pending_amount
 
-    # Create transaction for remaining amount
-    txn = Transaction(
-        project_id=invoice.project_id,
-        invoice_id=invoice.id,
-        type="receipt",
-        amount=remaining,
-        mode=PaymentMode.ADJUSTMENT.value,
-        reference="auto-mark-paid",
-        created_by=current_user.id,
-    )
-
-    db.add(txn)
+    # Create project ledger transaction only when invoice belongs to a project
+    # (transactions.project_id is NOT NULL)
+    if invoice.project_id is not None:
+        txn = Transaction(
+            project_id=invoice.project_id,
+            invoice_id=invoice.id,
+            type="receipt",
+            amount=remaining,
+            mode=PaymentMode.ADJUSTMENT.value,
+            reference="auto-mark-paid",
+            created_by=current_user.id,
+        )
+        db.add(txn)
 
     # Update invoice correctly
     invoice.paid_amount += remaining
@@ -1163,17 +1176,19 @@ async def pay_invoice(
     if amount > invoice.pending_amount or (invoice.paid_amount or Decimal("0")) + amount > invoice.total_amount:
         raise ValidationError("Amount exceeds pending")
 
-    # 1. Create transaction
-    txn = Transaction(
-        project_id=invoice.project_id,
-        invoice_id=invoice.id,
-        type="receipt",
-        amount=amount,
-        mode=mode.value,
-        reference=reference or f"inv:{invoice.id}",
-        created_by=current_user.id,
-    )
-    db.add(txn)
+    # 1. Create project ledger transaction only when invoice belongs to a project
+    txn = None
+    if invoice.project_id is not None:
+        txn = Transaction(
+            project_id=invoice.project_id,
+            invoice_id=invoice.id,
+            type="receipt",
+            amount=amount,
+            mode=mode.value,
+            reference=reference or f"inv:{invoice.id}",
+            created_by=current_user.id,
+        )
+        db.add(txn)
 
     # 2. Update invoice
     invoice.paid_amount = (invoice.paid_amount or Decimal("0")) + amount
@@ -1195,9 +1210,10 @@ async def pay_invoice(
         try:
             ar_acc = await get_accounts_receivable(db, company_id=inv_company_id)
             cash_acc = await get_primary_cash_account(db, company_id=inv_company_id)
+            txn_id = txn.id if txn else None
             je = JournalEntry(
                 entry_type="Receipt",
-                journal_number=f"J-REC-{txn.id or 'INV'+str(invoice.id)}",
+                journal_number=f"J-REC-{txn_id or 'INV'+str(invoice.id)}",
                 entry_date=date.today(),
                 description=f"Payment received for Invoice {invoice.id}",
                 status="Posted",
