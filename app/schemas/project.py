@@ -552,6 +552,20 @@ class TaskStatusUpdate(BaseSchema):
 # =========================================================
 
 
+def _validate_task_request_description(v: Optional[str]) -> Optional[str]:
+    """Normalizes optional task-request description and enforces 3..5000 chars when provided."""
+    if v is None:
+        return None
+    v_stripped = v.strip()
+    if not v_stripped or v_stripped.lower() in ("null", "undefined"):
+        return None
+    if len(v_stripped) < 3:
+        raise ValueError("Description must be at least 3 characters")
+    if len(v_stripped) > 5000:
+        raise ValueError("Description cannot exceed 5000 characters")
+    return v_stripped
+
+
 class TaskRequestBase(BaseModel):
     title: str = Field(..., min_length=3, max_length=255, description="Title of the task request")
     category: str = Field(..., min_length=3, max_length=100, description="Category of the task request (e.g. Construction, Electrical, General)")
@@ -584,14 +598,7 @@ class TaskRequestBase(BaseModel):
     @field_validator("description")
     @classmethod
     def validate_description(cls, v: Optional[str]) -> Optional[str]:
-        if v is None:
-            return None
-        v_stripped = v.strip()
-        if not v_stripped or v_stripped.lower() in ("null", "undefined"):
-            return None
-        if len(v_stripped) > 5000:
-            raise ValueError("Description cannot exceed 5000 characters")
-        return v_stripped
+        return _validate_task_request_description(v)
 
     @field_validator("attachment_url")
     @classmethod
@@ -666,11 +673,10 @@ class TaskRequestCreateForm:
         if clean_priority not in ("LOW", "MEDIUM", "HIGH"):
             raise HTTPException(status_code=422, detail="Priority must be one of: LOW, MEDIUM, HIGH")
 
-        clean_desc = self.description.strip() if self.description else None
-        if clean_desc in ("", "null", "undefined"):
-            clean_desc = None
-        elif clean_desc and len(clean_desc) > 5000:
-            raise HTTPException(status_code=422, detail="Description cannot exceed 5000 characters")
+        try:
+            clean_desc = _validate_task_request_description(self.description)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
 
         has_file = bool(
             (self.attachment and getattr(self.attachment, "filename", None) and self.attachment.filename.strip())
@@ -747,14 +753,7 @@ class TaskRequestUpdate(BaseModel):
     @field_validator("description")
     @classmethod
     def validate_description(cls, v: Optional[str]) -> Optional[str]:
-        if v is None:
-            return None
-        v_stripped = v.strip()
-        if not v_stripped or v_stripped.lower() in ("null", "undefined"):
-            return None
-        if len(v_stripped) > 5000:
-            raise ValueError("Description cannot exceed 5000 characters")
-        return v_stripped
+        return _validate_task_request_description(v)
 
     @field_validator("attachment_url")
     @classmethod
