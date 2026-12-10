@@ -23,7 +23,7 @@ from app.services.bulk_material_service import (
     TOKEN_TTL_SECONDS,
     TOKEN_KEY_PREFIX,
 )
-from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy import and_, delete, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from reportlab.platypus import SimpleDocTemplate, Table
 from openpyxl import Workbook
@@ -104,6 +104,7 @@ from app.models.material import (
     MaterialLedger,
     MaterialTransaction,
     Supplier,
+    SupplierMaterial,
     PurchaseOrder,
     MaterialTransfer,
 )
@@ -156,6 +157,8 @@ from app.schemas.material import (
     UsageMaterial,
     SupplierCreate,
     SupplierOut,
+    SupplierMaterialsAssignRequest,
+    SupplierMaterialOut,
     PurchaseOrderCreate,
     PurchaseOrderOut,
     TransferCreate,
@@ -1217,6 +1220,160 @@ async def material_summary(
 # ================= SUPPLIERS =================
 
 
+async def _get_scoped_supplier_or_404(
+    db: AsyncSession,
+    supplier_id: int,
+    current_user: User,
+) -> Supplier:
+    supplier = await db.get(Supplier, supplier_id)
+    if not supplier or supplier.is_deleted or supplier.company_id != current_user.company_id:
+        raise NotFoundError("Supplier not found")
+    return supplier
+
+
+async def _fetch_supplier_material_ids_map(
+    db: AsyncSession,
+    supplier_ids: List[int],
+) -> dict[int, List[int]]:
+    if not supplier_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(SupplierMaterial.supplier_id, SupplierMaterial.material_master_id)
+            .where(
+                SupplierMaterial.supplier_id.in_(supplier_ids),
+                SupplierMaterial.is_active == True,
+            )
+            .order_by(SupplierMaterial.id.asc())
+        )
+    ).all()
+    mapping: dict[int, List[int]] = {}
+    for sid, mm_id in rows:
+        mapping.setdefault(sid, []).append(mm_id)
+    return mapping
+
+
+def _to_supplier_out(supplier: Supplier, material_master_ids: List[int]) -> SupplierOut:
+    return SupplierOut(
+        id=supplier.id,
+        supplier_name=supplier.supplier_name,
+        contact_person=supplier.contact_person,
+        phone_email=supplier.phone_email,
+        gst_number=supplier.gst_number,
+        address=supplier.address,
+        material_master_ids=material_master_ids,
+    )
+
+
+async def _sync_supplier_materials(
+    db: AsyncSession,
+    *,
+    supplier: Supplier,
+    company_id: Optional[int],
+    catalog_items: List[dict],
+) -> List[int]:
+    """Validate and replace a supplier's active MaterialMaster catalog mappings."""
+    deduped: dict[int, dict] = {}
+    for entry in catalog_items:
+        mm_id = entry["material_master_id"]
+        deduped[mm_id] = entry
+
+    target_ids = list(deduped.keys())
+    if target_ids:
+        masters = (
+            await db.execute(
+                select(MaterialMaster).where(MaterialMaster.id.in_(target_ids))
+            )
+        ).scalars().all()
+        masters_by_id = {mm.id: mm for mm in masters}
+        for mm_id in target_ids:
+            mm = masters_by_id.get(mm_id)
+            if not mm:
+                raise NotFoundError(f"Material Master with ID {mm_id} not found")
+            if not mm.is_active:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Material Master '{mm.name}' is inactive and cannot be assigned.",
+                )
+            if mm.company_id is not None and company_id is not None and mm.company_id != company_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Forbidden: Material Master belongs to a different company",
+                )
+
+    existing_rows = (
+        await db.execute(
+            select(SupplierMaterial).where(SupplierMaterial.supplier_id == supplier.id)
+        )
+    ).scalars().all()
+    existing_by_mm = {row.material_master_id: row for row in existing_rows}
+
+    for mm_id, row in existing_by_mm.items():
+        if mm_id not in deduped:
+            await db.delete(row)
+
+    for mm_id, entry in deduped.items():
+        row = existing_by_mm.get(mm_id)
+        if row:
+            row.company_id = company_id
+            row.default_rate = entry.get("default_rate")
+            row.lead_time_days = entry.get("lead_time_days")
+            row.is_active = True
+        else:
+            db.add(
+                SupplierMaterial(
+                    company_id=company_id,
+                    supplier_id=supplier.id,
+                    material_master_id=mm_id,
+                    default_rate=entry.get("default_rate"),
+                    lead_time_days=entry.get("lead_time_days"),
+                    is_active=True,
+                )
+            )
+
+    await db.flush()
+    return target_ids
+
+
+async def _list_supplier_materials_out(
+    db: AsyncSession,
+    supplier_id: int,
+) -> List[SupplierMaterialOut]:
+    rows = (
+        await db.execute(
+            select(SupplierMaterial)
+            .options(selectinload(SupplierMaterial.material_master).selectinload(MaterialMaster.unit))
+            .where(
+                SupplierMaterial.supplier_id == supplier_id,
+                SupplierMaterial.is_active == True,
+            )
+            .order_by(SupplierMaterial.id.asc())
+        )
+    ).scalars().all()
+    results: List[SupplierMaterialOut] = []
+    for row in rows:
+        mm = row.material_master
+        if not mm or not mm.is_active:
+            continue
+        results.append(
+            SupplierMaterialOut(
+                id=row.id,
+                supplier_id=row.supplier_id,
+                material_master_id=row.material_master_id,
+                material_name=mm.name,
+                category=mm.category,
+                unit_id=mm.unit_id,
+                unit_name=(mm.unit.name if mm.unit else None),
+                brand=mm.brand,
+                unique_code=mm.unique_code,
+                default_rate=row.default_rate,
+                lead_time_days=row.lead_time_days,
+                is_active=row.is_active,
+            )
+        )
+    return results
+
+
 @router.get("/suppliers", response_model=List[SupplierOut])
 async def list_suppliers(
     skip: int = 0,
@@ -1242,7 +1399,8 @@ async def list_suppliers(
         .all()
     )
 
-    return [SupplierOut.model_validate(r) for r in rows]
+    mat_map = await _fetch_supplier_material_ids_map(db, [r.id for r in rows])
+    return [_to_supplier_out(r, mat_map.get(r.id, [])) for r in rows]
 
 
 # ================Get_supplier===============
@@ -1292,7 +1450,8 @@ async def get_supplier(
             detail="Supplier not found",
         )
 
-    return SupplierOut.model_validate(supplier)
+    mat_map = await _fetch_supplier_material_ids_map(db, [supplier.id])
+    return _to_supplier_out(supplier, mat_map.get(supplier.id, []))
 
 
 # ================Create_supplier===============
@@ -1447,6 +1606,17 @@ async def create_supplier(
 
     try:
         db.add(supplier)
+        await db.flush()
+
+        assigned_ids: List[int] = []
+        if payload.material_master_ids is not None:
+            assigned_ids = await _sync_supplier_materials(
+                db,
+                supplier=supplier,
+                company_id=current_user.company_id,
+                catalog_items=[{"material_master_id": mid} for mid in payload.material_master_ids],
+            )
+
         await db.commit()
         await db.refresh(supplier)
 
@@ -1454,7 +1624,7 @@ async def create_supplier(
         await db.rollback()
         _raise_supplier_integrity_error(exc, gst_number=gst_number, phone_email=phone_email)
 
-    return SupplierOut.model_validate(supplier)
+    return _to_supplier_out(supplier, assigned_ids)
 
 
 # ================update_supplier===============
@@ -1569,6 +1739,14 @@ async def update_supplier(
     supplier.address = new_address
 
     try:
+        if payload.material_master_ids is not None:
+            await _sync_supplier_materials(
+                db,
+                supplier=supplier,
+                company_id=supplier.company_id,
+                catalog_items=[{"material_master_id": mid} for mid in payload.material_master_ids],
+            )
+
         await db.commit()
         await db.refresh(supplier)
 
@@ -1576,7 +1754,78 @@ async def update_supplier(
         await db.rollback()
         _raise_supplier_integrity_error(exc, gst_number=new_gst, phone_email=new_phone_email)
 
-    return SupplierOut.model_validate(supplier)
+    mat_map = await _fetch_supplier_material_ids_map(db, [supplier.id])
+    return _to_supplier_out(supplier, mat_map.get(supplier.id, []))
+
+
+@router.get(
+    "/suppliers/{supplier_id}/materials",
+    response_model=List[SupplierMaterialOut],
+    summary="List Supplier Catalog Materials",
+)
+async def list_supplier_materials(
+    supplier_id: int,
+    current_user: User = Depends(require_permission("suppliers.view")),
+    db: AsyncSession = Depends(get_db_session),
+):
+    supplier = await _get_scoped_supplier_or_404(db, supplier_id, current_user)
+    return await _list_supplier_materials_out(db, supplier.id)
+
+
+@router.put(
+    "/suppliers/{supplier_id}/materials",
+    response_model=List[SupplierMaterialOut],
+    summary="Assign or Replace Supplier Catalog Materials",
+)
+async def assign_supplier_materials(
+    supplier_id: int,
+    payload: SupplierMaterialsAssignRequest,
+    current_user: User = Depends(require_permission("suppliers.edit")),
+    db: AsyncSession = Depends(get_db_session),
+):
+    supplier = await _get_scoped_supplier_or_404(db, supplier_id, current_user)
+    if payload.materials is not None:
+        items_data = [item.model_dump() for item in payload.materials]
+    elif payload.material_master_ids is not None:
+        items_data = [{"material_master_id": mid} for mid in payload.material_master_ids]
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide 'materials' or 'material_master_ids' to update the supplier catalog.",
+        )
+
+    await _sync_supplier_materials(
+        db,
+        supplier=supplier,
+        company_id=supplier.company_id,
+        catalog_items=items_data,
+    )
+    await db.commit()
+    return await _list_supplier_materials_out(db, supplier.id)
+
+
+@router.delete(
+    "/suppliers/{supplier_id}/materials/{material_master_id}",
+    response_model=MessageResponse,
+    summary="Remove Material from Supplier Catalog",
+)
+async def remove_supplier_material(
+    supplier_id: int,
+    material_master_id: int,
+    current_user: User = Depends(require_permission("suppliers.edit")),
+    db: AsyncSession = Depends(get_db_session),
+):
+    supplier = await _get_scoped_supplier_or_404(db, supplier_id, current_user)
+    res = await db.execute(
+        delete(SupplierMaterial).where(
+            SupplierMaterial.supplier_id == supplier.id,
+            SupplierMaterial.material_master_id == material_master_id,
+        )
+    )
+    if (res.rowcount or 0) == 0:
+        raise NotFoundError("Material mapping not found for this supplier")
+    await db.commit()
+    return MessageResponse(message="Material removed from supplier catalog successfully")
 
 
 # =============delete_supplier============

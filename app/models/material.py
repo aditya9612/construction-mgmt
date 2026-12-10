@@ -351,6 +351,46 @@ class Supplier(Base, TimestampMixin):
 
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False)
 
+    supplier_materials = relationship(
+        "SupplierMaterial",
+        back_populates="supplier",
+        cascade="all, delete-orphan",
+    )
+
+
+class SupplierMaterial(Base, TimestampMixin):
+    """Catalog mapping between a Supplier and the MaterialMaster items they supply."""
+
+    __tablename__ = "supplier_materials"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("companies.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    supplier_id: Mapped[int] = mapped_column(
+        ForeignKey("suppliers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    material_master_id: Mapped[int] = mapped_column(
+        ForeignKey("material_master.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    default_rate: Mapped[Optional[Decimal]] = mapped_column(DECIMAL(18, 2), nullable=True)
+    lead_time_days: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("1"), nullable=False
+    )
+
+    supplier = relationship("Supplier", back_populates="supplier_materials")
+    material_master = relationship("MaterialMaster", lazy="selectin")
+
+    __table_args__ = (
+        UniqueConstraint(
+            "supplier_id",
+            "material_master_id",
+            name="uq_supplier_material_master",
+        ),
+        Index("idx_supplier_materials_comp_mat", "company_id", "material_master_id"),
+    )
+
 
 # ================= PURCHASE ORDER =================
 

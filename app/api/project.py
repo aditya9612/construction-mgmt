@@ -99,26 +99,48 @@ from app.utils.common import (
 from app.utils.qr import generate_qr
 from app.models.labour import LabourProject
 
+_PROJECT_STATUS_LABELS = {
+    s.ProjectStatus.PLANNED: "Planned",
+    s.ProjectStatus.ONGOING: "Ongoing",
+    s.ProjectStatus.COMPLETED: "Completed",
+    s.ProjectStatus.ON_HOLD: "On Hold",
+    s.ProjectStatus.DELAYED: "Delayed",
+    s.ProjectStatus.CANCELLED: "Cancelled",
+}
+
+
 def compute_project_status(project):
+    """Return user-facing project status, treating overdue ONGOING projects as Delayed."""
     today = date.today()
-
-    if project.status == s.ProjectStatus.COMPLETED:
-        return "Completed"
-
-    if project.status == s.ProjectStatus.ON_HOLD:
-        return "On Hold"
-
-    if project.status == s.ProjectStatus.PLANNED:
-        return "Planned"
-
     if (
         project.status == s.ProjectStatus.ONGOING
         and project.end_date
         and today > project.end_date
     ):
         return "Delayed"
+    return _PROJECT_STATUS_LABELS.get(project.status, "Ongoing")
 
-    return "Ongoing"
+
+def _build_project_status_condition(status_value: s.ProjectStatus, today: date):
+    """Build SQLAlchemy filter predicate matching compute_project_status semantics."""
+    if status_value == s.ProjectStatus.DELAYED:
+        return or_(
+            m.Project.status == s.ProjectStatus.DELAYED,
+            and_(
+                m.Project.status == s.ProjectStatus.ONGOING,
+                m.Project.end_date.is_not(None),
+                m.Project.end_date < today,
+            ),
+        )
+    if status_value == s.ProjectStatus.ONGOING:
+        return and_(
+            m.Project.status == s.ProjectStatus.ONGOING,
+            or_(
+                m.Project.end_date.is_(None),
+                m.Project.end_date >= today,
+            ),
+        )
+    return m.Project.status == status_value
 
 
 def compute_milestone_status(milestone):
@@ -634,8 +656,9 @@ class ProjectsRepository:
             count_query = count_query.where(m.Project.project_name.ilike(like))
 
         if status:
-            query = query.where(m.Project.status == status)
-            count_query = count_query.where(m.Project.status == status)
+            cond = _build_project_status_condition(status, date.today())
+            query = query.where(cond)
+            count_query = count_query.where(cond)
 
         query = query.order_by(m.Project.id.desc()).limit(limit).offset(offset)
 
@@ -1130,17 +1153,7 @@ class ProjectsService:
         today = date.today()
 
         if status:
-
-            if status == s.ProjectStatus.DELAYED:
-
-                base_query = base_query.where(
-                    m.Project.status == s.ProjectStatus.ONGOING,
-                    m.Project.end_date.is_not(None),
-                    m.Project.end_date < today,
-                )
-
-            else:
-                base_query = base_query.where(m.Project.status == status)
+            base_query = base_query.where(_build_project_status_condition(status, today))
 
         count_query = select(func.count()).select_from(
             base_query.order_by(None).subquery()
@@ -1255,12 +1268,7 @@ class ProjectsService:
         if "project_name" in data and data["project_name"] is None:
             raise ValidationError("project_name cannot be null")
         if "status" in data:
-            allowed_statuses = [
-                s.ProjectStatus.PLANNED,
-                s.ProjectStatus.ONGOING,
-                s.ProjectStatus.ON_HOLD,
-                s.ProjectStatus.COMPLETED,
-            ]
+            allowed_statuses = list(s.ProjectStatus)
 
             if data["status"] not in allowed_statuses:
                 raise ValidationError("Invalid project status")
@@ -3583,13 +3591,13 @@ async def projects_module_summary(
     # 1. Summary
     q_total = select(func.count(m.Project.id))
     q_ongoing = select(func.count(m.Project.id)).where(
-        m.Project.status == ProjectStatus.ONGOING.value
+        _build_project_status_condition(s.ProjectStatus.ONGOING, today)
     )
     q_completed = select(func.count(m.Project.id)).where(
         m.Project.status == ProjectStatus.COMPLETED.value
     )
     q_delayed = select(func.count(m.Project.id)).where(
-        m.Project.status == ProjectStatus.ONGOING.value, m.Project.end_date < today
+        _build_project_status_condition(s.ProjectStatus.DELAYED, today)
     )
 
     if getattr(current_user, "is_super_admin", False) is not True:
@@ -3823,9 +3831,12 @@ async def get_project_health_score(
 
     score = 100
     if (
-        project.status == ProjectStatus.ONGOING.value
-        and project.end_date
-        and project.end_date < date.today()
+        project.status == ProjectStatus.DELAYED.value
+        or (
+            project.status == ProjectStatus.ONGOING.value
+            and project.end_date
+            and project.end_date < date.today()
+        )
     ):
         score -= 20
     elif project.status == ProjectStatus.ON_HOLD.value:

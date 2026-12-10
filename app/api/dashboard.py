@@ -295,6 +295,15 @@ async def get_kpi_comparison(db, company_id: Optional[int] = None):
 # =========================================
 
 
+def _is_project_delayed_sql(today: date):
+    """SQL predicate matching delayed projects (explicit DELAYED or overdue ONGOING)."""
+    return (m.Project.status == ProjectStatus.DELAYED.value) | (
+        (m.Project.status == ProjectStatus.ONGOING.value)
+        & (m.Project.end_date != None)
+        & (m.Project.end_date < today)
+    )
+
+
 @router.get("/admin", response_model=AdminDashboardOut)
 async def admin_dashboard(
     current_user: User = Depends(require_permission("dashboard.view")),
@@ -317,17 +326,20 @@ async def admin_dashboard(
         project_stats = await db.execute(
             select(
                 func.count(m.Project.id),
-                # Active: started, not completed, end date not crossed (or none)
+                # Active: ongoing, started, end date not crossed (or none)
                 func.sum(
                     case(
                         (
                             (
-                                (m.Project.start_date <= today)
+                                (m.Project.status == ProjectStatus.ONGOING.value)
+                                & (
+                                    (m.Project.start_date == None)
+                                    | (m.Project.start_date <= today)
+                                )
                                 & (
                                     (m.Project.end_date == None)
                                     | (m.Project.end_date >= today)
                                 )
-                                & (m.Project.status != ProjectStatus.COMPLETED.value)
                             ),
                             1,
                         ),
@@ -341,30 +353,39 @@ async def admin_dashboard(
                         else_=0,
                     )
                 ),
-                # Delayed: end date crossed, not completed
+                # Delayed: explicit DELAYED or overdue ONGOING
                 func.sum(
                     case(
-                        (
-                            (
-                                (m.Project.end_date != None)
-                                & (m.Project.end_date < today)
-                                & (m.Project.status != ProjectStatus.COMPLETED.value)
-                            ),
-                            1,
-                        ),
+                        (_is_project_delayed_sql(today), 1),
+                        else_=0,
+                    )
+                ),
+                # Planned
+                func.sum(
+                    case(
+                        (m.Project.status == ProjectStatus.PLANNED.value, 1),
+                        else_=0,
+                    )
+                ),
+                # On Hold
+                func.sum(
+                    case(
+                        (m.Project.status == ProjectStatus.ON_HOLD.value, 1),
                         else_=0,
                     )
                 ),
             ).where(m.Project.company_id == current_user.company_id)
         )
 
-        total, active, completed, delayed = project_stats.one()
+        total, active, completed, delayed, planned, on_hold = project_stats.one()
 
         project_overview = {
             "total": int(total or 0),
             "active": int(active or 0),
             "completed": int(completed or 0),
             "delayed": int(delayed or 0),
+            "planned": int(planned or 0),
+            "on_hold": int(on_hold or 0),
         }
 
         # ==========================================
@@ -498,9 +519,13 @@ async def admin_dashboard(
 
             if pstatus == ProjectStatus.COMPLETED.value:
                 health = "COMPLETED"
+            elif pstatus == ProjectStatus.CANCELLED.value:
+                health = "CANCELLED"
             elif pstatus == ProjectStatus.ON_HOLD.value:
                 health = "ON_HOLD"
-            elif pend and pend < today:
+            elif pstatus == ProjectStatus.DELAYED.value or (
+                pstatus == ProjectStatus.ONGOING.value and pend and pend < today
+            ):
                 health = "DELAYED"
             elif pstart and pend and pstart <= today:
                 total_days = (pend - pstart).days
@@ -620,7 +645,7 @@ async def admin_dashboard(
         else f"role:{current_user.role}:user:{current_user.id}"
     )
     version = await r.get_cache_version(redis, VERSION_KEY)
-    cache_key = f"admin_dashboard:v2:{current_user.company_id}:{scope_key}:{version}"
+    cache_key = f"admin_dashboard:v3:{current_user.company_id}:{scope_key}:{version}"
 
     # 1. Fast path: return cached JSON bytes directly without event-loop CPU re-serialization
     if redis is not None:
@@ -1174,8 +1199,7 @@ async def pm_command_center(
             await db.scalar(
                 select(func.count(m.Project.id)).where(
                     m.Project.id.in_(project_ids),
-                    m.Project.end_date < today,
-                    m.Project.status != ProjectStatus.COMPLETED.value,
+                    _is_project_delayed_sql(today),
                 )
             )
             or 0
@@ -1288,7 +1312,15 @@ async def pm_command_center(
             p_spent = spent_map.get(p.id, 0)
 
             status = "ON TRACK"
-            if p.end_date and p.end_date < today:
+            if p.status == ProjectStatus.COMPLETED.value:
+                status = "COMPLETED"
+            elif p.status == ProjectStatus.CANCELLED.value:
+                status = "CANCELLED"
+            elif p.status == ProjectStatus.ON_HOLD.value:
+                status = "ON_HOLD"
+            elif p.status == ProjectStatus.DELAYED.value or (
+                p.status == ProjectStatus.ONGOING.value and p.end_date and p.end_date < today
+            ):
                 status = "DELAYED"
             elif float(p_progress) < 20 and (today - (p.start_date or today)).days > 30:
                 status = "AT RISK"

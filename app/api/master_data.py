@@ -13,8 +13,11 @@ from app.utils.helpers import NotFoundError, ValidationError
 
 from app.core.dependencies import (
     get_request_redis,
+    require_permission,
     require_roles,
 )
+from app.models.material import Supplier, SupplierMaterial
+from app.schemas.material import MaterialSupplierOut
 
 from app.models.user import User, UserRole
 
@@ -740,6 +743,55 @@ async def get_material_master(
     )
 
     return response
+
+
+@router.get(
+    "/materials/{material_master_id}/suppliers",
+    response_model=list[MaterialSupplierOut],
+    summary="List Suppliers for Material Master Item",
+)
+async def get_suppliers_for_material_master(
+    material_master_id: int,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(require_permission("suppliers.view")),
+):
+    mat = await db.get(m.MaterialMaster, material_master_id)
+    if not mat:
+        raise NotFoundError("Material Master not found")
+    if (
+        getattr(current_user, "is_super_admin", False) is not True
+        and mat.company_id is not None
+        and mat.company_id != current_user.company_id
+    ):
+        raise NotFoundError("Material Master not found")
+
+    stmt = (
+        select(SupplierMaterial, Supplier)
+        .join(Supplier, Supplier.id == SupplierMaterial.supplier_id)
+        .where(
+            SupplierMaterial.material_master_id == material_master_id,
+            SupplierMaterial.is_active == True,
+            Supplier.is_deleted == False,
+        )
+        .order_by(Supplier.supplier_name.asc())
+    )
+    if getattr(current_user, "is_super_admin", False) is not True:
+        stmt = stmt.where(Supplier.company_id == current_user.company_id)
+
+    rows = (await db.execute(stmt)).all()
+    return [
+        MaterialSupplierOut(
+            supplier_id=sup.id,
+            supplier_name=sup.supplier_name,
+            contact_person=sup.contact_person,
+            phone_email=sup.phone_email,
+            gst_number=sup.gst_number,
+            default_rate=sm.default_rate,
+            lead_time_days=sm.lead_time_days,
+            is_active=sm.is_active,
+        )
+        for sm, sup in rows
+    ]
 
 
 # ===================== CREATE MATERIAL MASTER =====================

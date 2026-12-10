@@ -6,7 +6,7 @@ from sqlalchemy import select, func, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models.material import PurchaseOrder, Material, Supplier
+from app.models.material import PurchaseOrder, Material, Supplier, SupplierMaterial
 from app.models.purchase_order import PurchaseOrderItem
 from app.models.project import Project, SiteRequest
 from app.models.company import Company
@@ -164,6 +164,47 @@ async def _resolve_po_company_and_project(
     return company_id
 
 
+async def _assert_supplier_supplies_materials(
+    db: AsyncSession,
+    supplier: Supplier,
+    material_master_ids: List[int],
+    mat_names_by_id: Dict[int, str],
+) -> None:
+    """Enforce supplier catalog checks when the supplier has active catalog mappings.
+
+    Progressive safety: legacy suppliers with zero configured mappings in
+    `supplier_materials` continue to work without breaking existing workflows.
+    Once a supplier has one or more active catalog entries, ordered materials
+    must belong to that supplier's catalog.
+    """
+    if not material_master_ids:
+        return
+
+    mapped_ids = set(
+        (
+            await db.scalars(
+                select(SupplierMaterial.material_master_id).where(
+                    SupplierMaterial.supplier_id == supplier.id,
+                    SupplierMaterial.is_active == True,
+                )
+            )
+        ).all()
+    )
+    if not mapped_ids:
+        return
+
+    for mm_id in material_master_ids:
+        if mm_id not in mapped_ids:
+            mat_label = mat_names_by_id.get(mm_id, f"ID {mm_id}")
+            raise AppError(
+                status_code=400,
+                message=(
+                    f"Supplier '{supplier.supplier_name}' does not supply '{mat_label}' "
+                    f"(Material Master ID {mm_id}). Assign this material to the supplier's catalog first."
+                ),
+            )
+
+
 async def _validate_supplier_and_items(
     db: AsyncSession,
     effective_company_id: int,
@@ -249,6 +290,13 @@ async def _validate_supplier_and_items(
             "item_total": item_total,
             "unit": unit_name,
         })
+
+    await _assert_supplier_supplies_materials(
+        db,
+        supplier,
+        [v["mat_master_id"] for v in validated_items],
+        {v["mat_master_id"]: v["mat_name"] for v in validated_items},
+    )
 
     return total_po_quantity, total_po_amount, validated_items
 
@@ -740,6 +788,7 @@ async def update_purchase_order(
         po.project_id = update_data["project_id"]
 
     # 2. Supplier updates
+    active_supplier: Optional[Supplier] = None
     if "supplier_id" in update_data and update_data["supplier_id"] is not None:
         new_sup = await db.get(Supplier, update_data["supplier_id"])
         if not new_sup or new_sup.is_deleted:
@@ -747,6 +796,9 @@ async def update_purchase_order(
         if new_sup.company_id is not None and effective_company_id is not None and new_sup.company_id != effective_company_id:
             raise AppError(status_code=403, message="Forbidden: Supplier belongs to another company")
         po.supplier_id = update_data["supplier_id"]
+        active_supplier = new_sup
+    elif po.supplier_id is not None:
+        active_supplier = await db.get(Supplier, po.supplier_id)
 
     if "boq_item_id" in update_data:
         po.boq_item_id = update_data["boq_item_id"]
@@ -815,6 +867,14 @@ async def update_purchase_order(
                 "unit": unit_name,
             })
 
+        if active_supplier is not None:
+            await _assert_supplier_supplies_materials(
+                db,
+                active_supplier,
+                [v["mat_master_id"] for v in validated_items],
+                {v["mat_master_id"]: v["mat_name"] for v in validated_items},
+            )
+
         for old_item in list(po.items or []):
             await db.delete(old_item)
         if po.items is not None:
@@ -871,6 +931,19 @@ async def update_purchase_order(
             po.material_name = mat_master.name
         elif "material_name" in update_data and update_data["material_name"]:
             po.material_name = update_data["material_name"]
+
+        if active_supplier is not None:
+            check_ids: List[int] = []
+            check_names: Dict[int, str] = {}
+            if mat_master_id:
+                check_ids.append(mat_master_id)
+                check_names[mat_master_id] = po.material_name or f"ID {mat_master_id}"
+            else:
+                for it in (po.items or []):
+                    if not it.is_deleted and it.material_master_id:
+                        check_ids.append(it.material_master_id)
+                        check_names[it.material_master_id] = it.material_name or f"ID {it.material_master_id}"
+            await _assert_supplier_supplies_materials(db, active_supplier, check_ids, check_names)
 
         po.material_id = mat_id
         po.quantity = new_qty

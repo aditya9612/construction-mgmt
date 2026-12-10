@@ -91,7 +91,7 @@ class ProjectActivity(BaseModel):
 
 
 class AdminDashboardOut(BaseModel):
-    project_overview: dict  # {total, active, completed, delayed}
+    project_overview: dict  # {total, active, completed, delayed, planned, on_hold}
     financial: dict  # {revenue, expense, profit}
     vitals: AdminVitals
     active_users: int
