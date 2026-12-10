@@ -2477,6 +2477,14 @@ async def update_usage(
     return EquipmentUsageOut.model_validate(usage)
 
 
+# ========================= DELETE USAGE===========================
+
+
+@router.delete(
+    "/usage/{usage_id}",
+    response_model=DeleteUsageResponse,
+    status_code=status.HTTP_200_OK,
+)
 async def delete_usage(
     usage_id: int,
     current_user: User = Depends(require_permission("equipment.delete")),
@@ -2484,6 +2492,12 @@ async def delete_usage(
     redis=Depends(get_request_redis),
     request: Request = None,
 ):
+    if current_user.company_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Super Admin cannot access standard equipment APIs",
+        )
+
     usage = await db.get(
         EquipmentUsage,
         usage_id,
@@ -2496,6 +2510,17 @@ async def delete_usage(
         )
 
     equipment = await get_active_equipment_or_404(db, usage.equipment_id, current_user)
+
+    if equipment.project_id is not None:
+        try:
+            await assert_project_access(
+                db, project_id=equipment.project_id, current_user=current_user
+            )
+        except Exception:
+            raise HTTPException(
+                status_code=404,
+                detail="Usage record not found",
+            )
 
     if usage.cost is None or usage.rental_rate_at_usage is None:
         raise HTTPException(
