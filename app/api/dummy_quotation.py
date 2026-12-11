@@ -253,6 +253,12 @@ async def create_dummy_quotation(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_active_user)
 ):
+    if not payload.items:
+        raise HTTPException(
+            status_code=400,
+            detail="Please add at least one item.",
+        )
+
     qt_no = await generate_dummy_quotation_no(db)
     
     new_quote = DummyQuotation(
@@ -400,6 +406,11 @@ async def update_dummy_quotation(
         
     # If items are provided, replace them completely
     if items_in is not None:
+        if len(items_in) == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Please add at least one item.",
+            )
         # Delete existing items (cascade will delete measurements)
         await db.execute(
             delete(DummyQuotationItem).where(DummyQuotationItem.dummy_quotation_id == quotation.id)

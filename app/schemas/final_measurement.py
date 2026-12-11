@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 from app.core.enums import MeasurementStatus
 from decimal import Decimal
 
@@ -60,7 +60,18 @@ class FinalMeasurementBase(BaseModel):
 
 
 class FinalMeasurementCreate(FinalMeasurementBase):
-    pass
+    @model_validator(mode="after")
+    def validate_retention_not_exceeding_subtotal(self):
+        subtotal = (
+            Decimal(str(self.final_area)) * Decimal(str(self.approved_rate))
+            + Decimal(str(self.extra_area)) * Decimal(str(self.extra_rate))
+        )
+        retention = Decimal(str(self.retention_amount or 0))
+        if retention > subtotal:
+            raise ValueError(
+                f"Retention Amount ({retention:,.2f}) cannot exceed total subtotal amount ({subtotal:,.2f})"
+            )
+        return self
 
 
 class FinalMeasurementUpdate(BaseModel):

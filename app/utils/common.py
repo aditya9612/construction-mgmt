@@ -147,7 +147,9 @@ async def generate_business_id(
     For MAT material codes, delegates to the atomic database sequence service
     to guarantee race-condition free sequential allocation across concurrent requests.
     """
-    if prefix == "MAT" and column_name == "material_code":
+    if (prefix == "MAT" and column_name == "material_code") or (
+        prefix == "OWN" and column_name == "owner_code"
+    ):
         from app.services.sequence_service import allocate_material_code
         return await allocate_material_code(db=db, prefix=prefix, padding=padding)
 

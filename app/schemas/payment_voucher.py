@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing import Optional
 from datetime import datetime
 from decimal import Decimal
@@ -22,7 +22,28 @@ class PaymentVoucherBase(BaseModel):
     reference_no: Optional[str] = None
 
 class PaymentVoucherCreate(PaymentVoucherBase):
-    pass
+    @model_validator(mode="after")
+    def validate_amounts(self):
+        for name, val in (
+            ("base_amount", self.base_amount),
+            ("gst_amount", self.gst_amount),
+            ("gross_amount", self.gross_amount),
+            ("tds_amount", self.tds_amount),
+            ("retention_amount", self.retention_amount),
+            ("net_payable_amount", self.net_payable_amount),
+        ):
+            if val is not None and val < Decimal("0"):
+                raise ValueError(f"{name} cannot be negative")
+        if self.gross_amount > Decimal("0"):
+            if self.retention_amount > self.gross_amount:
+                raise ValueError(
+                    f"Retention Amount ({self.retention_amount:,.2f}) cannot exceed Gross Amount ({self.gross_amount:,.2f})"
+                )
+            if (self.tds_amount + self.retention_amount) > self.gross_amount:
+                raise ValueError(
+                    f"TDS ({self.tds_amount:,.2f}) + Retention ({self.retention_amount:,.2f}) cannot exceed Gross Amount ({self.gross_amount:,.2f})"
+                )
+        return self
 
 class PaymentVoucherUpdate(BaseModel):
     status: str

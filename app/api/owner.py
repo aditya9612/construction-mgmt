@@ -83,6 +83,16 @@ async def create_owner(
 
     target_company_id = current_user.company_id
     data = payload.model_dump()
+    if isinstance(data.get("owner_name"), str):
+        data["owner_name"] = data["owner_name"].strip()
+    if isinstance(data.get("mobile"), str):
+        data["mobile"] = data["mobile"].strip()
+
+    existing_mobile = await db.scalar(
+        select(Owner.id).where(Owner.mobile == data["mobile"])
+    )
+    if existing_mobile:
+        raise ValidationError("Mobile number already exists")
 
     for _ in range(3):
         try:
@@ -107,20 +117,34 @@ async def create_owner(
             logger.info(f"Owner created id={obj.id}")
             return OwnerOut.model_validate(obj)
 
-        except IntegrityError:
+        except IntegrityError as exc:
             await db.rollback()
-            logger.warning("Retrying owner creation due to duplicate owner_code")
-        except Exception:
+            orig_msg = str(getattr(exc, "orig", exc)).lower()
+            if "mobile" in orig_msg:
+                raise ValidationError("Mobile number already exists")
+            dup_mobile = await db.scalar(
+                select(Owner.id).where(Owner.mobile == data["mobile"])
+            )
+            if dup_mobile:
+                raise ValidationError("Mobile number already exists")
+            if "owner_code" in orig_msg or "duplicate" in orig_msg:
+                logger.warning("Retrying owner creation due to duplicate owner_code")
+                continue
+            raise ValidationError(
+                "Unable to create owner due to invalid or conflicting owner details."
+            )
+        except ValidationError:
             await db.rollback()
-            logger.exception("Owner creation failed")
-            raise HTTPException(
-                status_code=500,
-                detail="An internal error occurred while creating owner",
+            raise
+        except Exception as exc:
+            await db.rollback()
+            logger.exception(f"Owner creation failed: {exc}")
+            raise ValidationError(
+                "Unable to generate a unique owner code for the new owner. Please try again."
             )
 
-    raise HTTPException(
-        status_code=500,
-        detail="Failed to create owner with unique owner_code after multiple retries",
+    raise ValidationError(
+        "Unable to generate a unique owner code after multiple attempts. Please try again."
     )
 
 

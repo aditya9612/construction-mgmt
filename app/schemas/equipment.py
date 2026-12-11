@@ -6,6 +6,7 @@ from pydantic import (
     ConfigDict,
     Field,
     field_validator,
+    model_validator,
 )
 
 from app.schemas.base import BaseSchema
@@ -558,6 +559,13 @@ class EquipmentRentalCreate(BaseSchema):
 
     billing_mode: Optional[RentalBillingMode] = None
 
+    total_hours: Optional[Decimal] = Field(
+        None,
+        gt=0,
+        max_digits=10,
+        decimal_places=2,
+    )
+
     expected_end_date: Optional[date] = None
     actual_return_date: Optional[date] = None
     is_received: Optional[bool] = None
@@ -609,6 +617,16 @@ class EquipmentRentalCreate(BaseSchema):
 
         return v
 
+    @model_validator(mode="after")
+    def validate_billing_mode_hours(self):
+        if self.billing_mode == RentalBillingMode.PER_HOUR and (
+            self.total_hours is None or self.total_hours <= 0
+        ):
+            raise ValueError(
+                "total_hours is required and must be greater than 0 when billing_mode is PER_HOUR."
+            )
+        return self
+
 
 # =====================================================
 # EQUIPMENT RENTAL UPDATE
@@ -644,6 +662,13 @@ class EquipmentRentalUpdate(BaseSchema):
     )
 
     billing_mode: Optional[RentalBillingMode] = None
+
+    total_hours: Optional[Decimal] = Field(
+        None,
+        gt=0,
+        max_digits=10,
+        decimal_places=2,
+    )
 
     expected_end_date: Optional[date] = None
     actual_return_date: Optional[date] = None
@@ -741,6 +766,8 @@ class EquipmentRentalOut(BaseSchema):
     per_day_cost: Optional[float]
 
     billing_mode: Optional[str] = None
+
+    total_hours: Optional[float] = None
 
     project_id: Optional[int]
 

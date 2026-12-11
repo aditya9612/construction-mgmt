@@ -121,6 +121,25 @@ class PaymentService:
         if gross <= Decimal("0"):
             raise HTTPException(status_code=400, detail="Gross amount must be greater than 0")
 
+        try:
+            tds_amt = Decimal(str(kwargs.get("tds_amount", 0) or 0))
+            retention_amt = Decimal(str(kwargs.get("retention_amount", 0) or 0))
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid tds_amount or retention_amount")
+
+        if tds_amt < Decimal("0") or retention_amt < Decimal("0"):
+            raise HTTPException(status_code=400, detail="TDS and retention amounts cannot be negative")
+        if retention_amt > gross:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Retention Amount ({retention_amt:,.2f}) cannot exceed Gross Amount ({gross:,.2f})",
+            )
+        if (tds_amt + retention_amt) > gross:
+            raise HTTPException(
+                status_code=400,
+                detail=f"TDS ({tds_amt:,.2f}) + Retention ({retention_amt:,.2f}) cannot exceed Gross Amount ({gross:,.2f})",
+            )
+
         outstanding = Decimal(str(bill.total_amount)) - Decimal(str(bill.amount_paid or 0))
         if gross > outstanding:
             raise HTTPException(

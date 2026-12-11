@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.daily_stock import DailyStockReconciliation
 from app.models.inventory import GoodsReceiptNote, MaterialIssue
 from app.models.material import Material, PurchaseOrder
+from app.models.owner import Owner
 from app.models.sequence import BusinessSequence
 from app.core.logger import logger
 
@@ -28,6 +29,7 @@ _SEQUENCE_SOURCES: Dict[str, Tuple[str, str, Type, object]] = {
         DailyStockReconciliation,
         DailyStockReconciliation.reconciliation_number,
     ),
+    "OWN": ("owners", "owner_code", Owner, Owner.owner_code),
 }
 
 

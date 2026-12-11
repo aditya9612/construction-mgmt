@@ -66,7 +66,7 @@ from app.models.user import User, UserRole
 from app.services.notification_service import create_notification
 
 # Internal - Enums
-from app.core.enums import EquipmentCondition, EquipmentStatus, PurchaseType
+from app.core.enums import EquipmentCondition, EquipmentStatus, PurchaseType, RentalBillingMode
 from openpyxl.cell.cell import MergedCell
 
 # Internal - Schemas
@@ -3371,6 +3371,58 @@ async def list_maintenance(
 # ======================= RENTAL ====================
 
 
+def _compute_rental_per_day_cost(
+    rental_cost: Decimal | float | None,
+    billing_mode: Optional[RentalBillingMode],
+    duration: int,
+    total_hours: Decimal | float | None = None,
+) -> float:
+    """Compute effective per-day rental cost consistently across all billing modes."""
+    cost = float(rental_cost or 0)
+    if billing_mode == RentalBillingMode.PER_DAY:
+        return round(cost, 2)
+    if billing_mode == RentalBillingMode.PER_WEEK:
+        return round(cost / 7.0, 2)
+    if billing_mode == RentalBillingMode.PER_MONTH:
+        return round(cost / 30.0, 2)
+    if billing_mode == RentalBillingMode.PER_HOUR:
+        if total_hours is not None and float(total_hours) > 0 and duration > 0:
+            return round((cost * float(total_hours)) / duration, 2)
+        return round(cost, 2)
+    if billing_mode == RentalBillingMode.LUMP_SUM:
+        return round(cost, 2)
+    # Legacy NULL behavior
+    return round(cost / duration, 2) if duration > 0 else 0.0
+
+
+def _compute_rental_invoice_amount(
+    rental: EquipmentRental,
+    actual_end_date: date,
+) -> float:
+    """Compute total invoiceable amount for an EquipmentRental across all billing modes."""
+    cost = float(rental.rental_cost or 0)
+    inclusive_days = max(1, (actual_end_date - rental.start_date).days + 1)
+
+    if rental.billing_mode == RentalBillingMode.PER_DAY:
+        return round(cost * inclusive_days, 2)
+    if rental.billing_mode == RentalBillingMode.PER_WEEK:
+        return round(cost * (inclusive_days / 7.0), 2)
+    if rental.billing_mode == RentalBillingMode.PER_MONTH:
+        return round(cost * (inclusive_days / 30.0), 2)
+    if rental.billing_mode == RentalBillingMode.PER_HOUR:
+        if rental.total_hours is None or float(rental.total_hours) <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="total_hours is required and must be greater than 0 to invoice a PER_HOUR rental.",
+            )
+        return round(cost * float(rental.total_hours), 2)
+    if rental.billing_mode == RentalBillingMode.LUMP_SUM:
+        return round(cost, 2)
+    # Legacy NULL behavior
+    days = max(1, (actual_end_date - rental.start_date).days)
+    return round(cost * days, 2)
+
+
 @router.post(
     "/{equipment_id}/rental",
     response_model=EquipmentRentalOut,
@@ -3549,6 +3601,7 @@ async def create_rental(
         client_name=payload.client_name,
         notes=payload.notes,
         billing_mode=payload.billing_mode,
+        total_hours=payload.total_hours,
     )
 
     db.add(rental)
@@ -3613,6 +3666,7 @@ async def create_rental(
             "client_name": payload.client_name,
             "status": equipment.status.value,
             "billing_mode": payload.billing_mode.value if payload.billing_mode else None,
+            "total_hours": float(payload.total_hours) if payload.total_hours is not None else None,
         },
         user_id=current_user.id,
         request=request,
@@ -3642,14 +3696,12 @@ async def create_rental(
 
     duration = (end_date - start_date).days + 1
 
-    from app.core.enums import RentalBillingMode
-
-    if rental.billing_mode == RentalBillingMode.PER_DAY:
-        per_day_cost = float(rental.rental_cost)
-    elif rental.billing_mode == RentalBillingMode.LUMP_SUM:
-        per_day_cost = float(rental.rental_cost)
-    else:
-        per_day_cost = float(rental.rental_cost) / duration if duration > 0 else 0
+    per_day_cost = _compute_rental_per_day_cost(
+        rental.rental_cost,
+        rental.billing_mode,
+        duration,
+        rental.total_hours,
+    )
 
     return EquipmentRentalOut(
         id=rental.id,
@@ -3664,8 +3716,9 @@ async def create_rental(
         created_at=rental.created_at,
         status=rental_status,
         duration=duration,
-        per_day_cost=round(per_day_cost, 2),
+        per_day_cost=per_day_cost,
         billing_mode=rental.billing_mode.value if rental.billing_mode else None,
+        total_hours=float(rental.total_hours) if rental.total_hours is not None else None,
     )
 
 
@@ -3782,20 +3835,16 @@ async def list_rental(
     result = await db.execute(stmt)
     rentals = result.scalars().all()
 
-    from app.core.enums import RentalBillingMode
-
     rental_items = []
     for rental in rentals:
         end_d = rental.end_date or rental.start_date
         duration = (end_d - rental.start_date).days + 1
-        if rental.billing_mode == RentalBillingMode.PER_DAY:
-            per_day_cost = float(rental.rental_cost or 0)
-        elif rental.billing_mode == RentalBillingMode.LUMP_SUM:
-            per_day_cost = float(rental.rental_cost or 0)
-        else:
-            per_day_cost = (
-                float(rental.rental_cost or 0) / duration if duration > 0 else 0
-            )
+        per_day_cost = _compute_rental_per_day_cost(
+            rental.rental_cost,
+            rental.billing_mode,
+            duration,
+            rental.total_hours,
+        )
 
         status = (
             "COMPLETED"
@@ -3821,9 +3870,10 @@ async def list_rental(
                 created_at=rental.created_at,
                 status=status,
                 duration=duration,
-                per_day_cost=round(per_day_cost, 2),
+                per_day_cost=per_day_cost,
                 is_completed=rental.is_completed,
                 billing_mode=rental.billing_mode.value if rental.billing_mode else None,
+                total_hours=float(rental.total_hours) if rental.total_hours is not None else None,
             )
         )
 
@@ -3892,14 +3942,12 @@ async def get_rental(
     else:
         rental_status = "ACTIVE"
 
-    from app.core.enums import RentalBillingMode
-    if rental.billing_mode == RentalBillingMode.PER_DAY:
-        per_day_cost = float(rental.rental_cost)
-    elif rental.billing_mode == RentalBillingMode.LUMP_SUM:
-        per_day_cost = float(rental.rental_cost)
-    else:
-        # Legacy NULL behavior
-        per_day_cost = float(rental.rental_cost) / duration if duration > 0 else 0
+    per_day_cost = _compute_rental_per_day_cost(
+        rental.rental_cost,
+        rental.billing_mode,
+        duration,
+        rental.total_hours,
+    )
 
     return EquipmentRentalOut(
         id=rental.id,
@@ -3914,9 +3962,10 @@ async def get_rental(
         created_at=rental.created_at,
         status=rental_status,
         duration=duration,
-        per_day_cost=round(per_day_cost, 2),
+        per_day_cost=per_day_cost,
         is_completed=rental.is_completed,
         billing_mode=rental.billing_mode.value if rental.billing_mode else None,
+        total_hours=float(rental.total_hours) if rental.total_hours is not None else None,
     )
 
 
@@ -4060,6 +4109,24 @@ async def update_rental(
         or prospective_start
     )
 
+    prospective_mode = (
+        update_data["billing_mode"]
+        if "billing_mode" in update_data
+        else rental.billing_mode
+    )
+    prospective_hours = (
+        update_data["total_hours"]
+        if "total_hours" in update_data
+        else rental.total_hours
+    )
+    if prospective_mode == RentalBillingMode.PER_HOUR and (
+        prospective_hours is None or float(prospective_hours) <= 0
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="total_hours is required and must be greater than 0 when billing_mode is PER_HOUR.",
+        )
+
     if prospective_end < prospective_start:
         raise HTTPException(
             status_code=400,
@@ -4166,14 +4233,12 @@ async def update_rental(
 
     duration = ((rental.end_date or rental.start_date) - rental.start_date).days + 1
 
-    from app.core.enums import RentalBillingMode
-    if rental.billing_mode == RentalBillingMode.PER_DAY:
-        per_day_cost_val = round(float(rental.rental_cost), 2)
-    elif rental.billing_mode == RentalBillingMode.LUMP_SUM:
-        per_day_cost_val = round(float(rental.rental_cost), 2)
-    else:
-        # Legacy NULL behavior
-        per_day_cost_val = round(float(rental.rental_cost) / duration, 2)
+    per_day_cost_val = _compute_rental_per_day_cost(
+        rental.rental_cost,
+        rental.billing_mode,
+        duration,
+        rental.total_hours,
+    )
 
     return EquipmentRentalOut(
         id=rental.id,
@@ -4193,6 +4258,7 @@ async def update_rental(
         per_day_cost=per_day_cost_val,
         is_completed=rental.is_completed,
         billing_mode=rental.billing_mode.value if rental.billing_mode else None,
+        total_hours=float(rental.total_hours) if rental.total_hours is not None else None,
     )
 
 
@@ -4434,21 +4500,12 @@ async def complete_rental(
 
     duration = (end_date - rental.start_date).days + 1
 
-    from app.core.enums import RentalBillingMode
-    if rental.billing_mode == RentalBillingMode.PER_DAY:
-        per_day_cost = round(float(rental.rental_cost), 2)
-    elif rental.billing_mode == RentalBillingMode.LUMP_SUM:
-        per_day_cost = round(float(rental.rental_cost), 2)
-    else:
-        # Legacy NULL behavior
-        per_day_cost = (
-            round(
-                float(rental.rental_cost) / duration,
-                2,
-            )
-            if duration > 0
-            else 0
-        )
+    per_day_cost = _compute_rental_per_day_cost(
+        rental.rental_cost,
+        rental.billing_mode,
+        duration,
+        rental.total_hours,
+    )
 
     return EquipmentRentalOut(
         id=rental.id,
@@ -4466,6 +4523,7 @@ async def complete_rental(
         per_day_cost=per_day_cost,
         is_completed=rental.is_completed,
         billing_mode=rental.billing_mode.value if rental.billing_mode else None,
+        total_hours=float(rental.total_hours) if rental.total_hours is not None else None,
     )
 
 
@@ -7373,19 +7431,8 @@ async def generate_rental_out_invoice(
         raise HTTPException(status_code=400, detail="Invoice already generated for this rental.")
 
     # We must calculate duration based on start/end dates
-    from app.core.enums import RentalBillingMode
     actual_end_date = rental.end_date or date.today()
-    if rental.billing_mode == RentalBillingMode.PER_DAY:
-        inclusive_days = (actual_end_date - rental.start_date).days + 1
-        total_amount = float(rental.rental_cost) * inclusive_days
-    elif rental.billing_mode == RentalBillingMode.LUMP_SUM:
-        total_amount = float(rental.rental_cost)
-    else:
-        # Legacy NULL behavior
-        days = (actual_end_date - rental.start_date).days
-        # If returned same day, count as 1 day minimum for billing usually, but let's just use max(1, days)
-        days = max(1, days)
-        total_amount = float(rental.rental_cost) * days
+    total_amount = _compute_rental_invoice_amount(rental, actual_end_date)
 
     company_id = current_user.company_id
 

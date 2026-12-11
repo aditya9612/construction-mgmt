@@ -9760,6 +9760,79 @@ drawing_router = APIRouter(prefix="/drawings", tags=["Drawings"])
 
 
 # ===================== DRAWING FOLDERS =====================
+async def _serialize_drawings_out(
+    db: AsyncSession,
+    drawings: list[m.DrawingDocument],
+) -> list[s.DrawingOut]:
+    """Serialize DrawingDocument rows with uploaded_by_user_id & uploaded_by_name (Approval fallback)."""
+    if not drawings:
+        return []
+
+    fallback_ids = [d.id for d in drawings if d.uploaded_by_user_id is None]
+    approval_user_by_drawing: dict[int, int] = {}
+    if fallback_ids:
+        app_rows = (
+            await db.execute(
+                select(Approval.entity_id, Approval.requested_by)
+                .where(
+                    Approval.entity_type == "drawing",
+                    Approval.entity_id.in_(fallback_ids),
+                    Approval.requested_by.isnot(None),
+                )
+                .order_by(Approval.id.asc())
+            )
+        ).all()
+        for ent_id, req_by in app_rows:
+            if ent_id not in approval_user_by_drawing and req_by is not None:
+                approval_user_by_drawing[ent_id] = req_by
+
+    resolved_uid_by_drawing: dict[int, Optional[int]] = {}
+    all_user_ids: set[int] = set()
+    for d in drawings:
+        uid = (
+            d.uploaded_by_user_id
+            if d.uploaded_by_user_id is not None
+            else approval_user_by_drawing.get(d.id)
+        )
+        resolved_uid_by_drawing[d.id] = uid
+        if uid is not None:
+            all_user_ids.add(uid)
+
+    user_name_by_id: dict[int, str] = {}
+    if all_user_ids:
+        u_rows = (
+            await db.execute(
+                select(User.id, User.full_name, User.email).where(User.id.in_(all_user_ids))
+            )
+        ).all()
+        for uid, full_name, email in u_rows:
+            display = (full_name or "").strip() or (email or "")
+            if display:
+                user_name_by_id[uid] = display
+
+    serialized: list[s.DrawingOut] = []
+    for d in drawings:
+        uid = resolved_uid_by_drawing.get(d.id)
+        serialized.append(
+            s.DrawingOut(
+                id=d.id,
+                project_id=d.project_id,
+                drawing_name=d.drawing_name,
+                version=d.version,
+                date=d.date,
+                remarks=d.remarks,
+                file_url=d.file_url,
+                is_folder=bool(d.is_folder),
+                parent_id=d.parent_id,
+                approval_status=d.approval_status,
+                approval_id=d.approval_id,
+                uploaded_by_user_id=uid,
+                uploaded_by_name=user_name_by_id.get(uid) if uid is not None else None,
+            )
+        )
+    return serialized
+
+
 @drawing_router.post("/folders", response_model=s.DrawingFolderOut)
 async def create_folder(
     data: s.DrawingFolderCreate,
@@ -9775,11 +9848,16 @@ async def create_folder(
         parent_id=data.parent_id,
         approval_status=DocumentStatus.APPROVED,
         is_latest_version=True,
+        uploaded_by_user_id=current_user.id,
     )
 
     db.add(obj)
     await db.commit()
     await db.refresh(obj)
+
+    uploader_name = (getattr(current_user, "full_name", None) or "").strip() or getattr(
+        current_user, "email", None
+    )
 
     return s.DrawingFolderOut(
         id=obj.id,
@@ -9787,6 +9865,8 @@ async def create_folder(
         folder_name=obj.drawing_name,
         parent_id=obj.parent_id,
         is_folder=obj.is_folder,
+        uploaded_by_user_id=obj.uploaded_by_user_id,
+        uploaded_by_name=uploader_name,
     )
 
 
@@ -9893,6 +9973,7 @@ async def upload_drawing(
             is_latest_version=True,
             parent_id=parent_id,
             is_folder=False,
+            uploaded_by_user_id=current_user.id,
         )
 
         db.add(obj)
@@ -9921,7 +10002,7 @@ async def upload_drawing(
 
         await db.refresh(obj)
 
-        return obj
+        return (await _serialize_drawings_out(db, [obj]))[0]
 
     except IntegrityError as exc:
 
@@ -10050,7 +10131,7 @@ async def update_drawing(
 
     await db.refresh(obj)
 
-    return obj
+    return (await _serialize_drawings_out(db, [obj]))[0]
 
 
 # ===================== Approval History =====================
@@ -10158,8 +10239,9 @@ async def list_drawings(
     result = await db.execute(stmt)
     items = result.scalars().all()
     total = await db.scalar(count_stmt)
+    serialized_items = await _serialize_drawings_out(db, items)
     return PaginatedResponse[s.DrawingOut](
-        items=items,
+        items=serialized_items,
         meta=PaginationMeta(
             total=total or 0,
             limit=limit,
@@ -10204,7 +10286,7 @@ async def get_versions(
 
     drawings = result.scalars().all()
 
-    return drawings
+    return await _serialize_drawings_out(db, drawings)
 
 
 # ===================== Latest =====================
@@ -10243,7 +10325,7 @@ async def get_latest(
     if not drawings:
         raise HTTPException(status_code=404, detail="No drawings found")
 
-    return drawings
+    return await _serialize_drawings_out(db, drawings)
 
 
 # ===================== Delete =====================

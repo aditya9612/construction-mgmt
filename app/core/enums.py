@@ -344,4 +344,7 @@ class WagePeriodType(str, Enum):
 
 class RentalBillingMode(str, Enum):
     PER_DAY = "PER_DAY"
+    PER_WEEK = "PER_WEEK"
+    PER_MONTH = "PER_MONTH"
+    PER_HOUR = "PER_HOUR"
     LUMP_SUM = "LUMP_SUM"

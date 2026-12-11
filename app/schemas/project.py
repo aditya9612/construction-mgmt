@@ -1394,6 +1394,8 @@ class DrawingOut(DrawingCreate):
 
     approval_status: Optional[DocumentStatus] = None
     approval_id: Optional[int] = None
+    uploaded_by_user_id: Optional[int] = None
+    uploaded_by_name: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -1414,6 +1416,8 @@ class DrawingFolderOut(BaseSchema):
     folder_name: str
     parent_id: Optional[int] = None
     is_folder: bool
+    uploaded_by_user_id: Optional[int] = None
+    uploaded_by_name: Optional[str] = None
 
     class Config:
         from_attributes = True

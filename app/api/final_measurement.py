@@ -61,6 +61,14 @@ async def _get_scoped_measurement(
     return obj
 
 
+def _validate_retention_against_subtotal(retention: Decimal, subtotal: Decimal) -> None:
+    """Reject retention amounts that exceed the computed measurement subtotal."""
+    if retention > subtotal:
+        raise ValidationError(
+            f"Retention Amount ({retention:,.2f}) cannot exceed total subtotal amount ({subtotal:,.2f})"
+        )
+
+
 @router.post("", response_model=FinalMeasurementOut)
 async def create_measurement(
     payload: FinalMeasurementCreate,
@@ -134,11 +142,12 @@ async def create_measurement(
                     f"Measurement exceeds BOQ quantity. Available: {float(boq_item.quantity) - existing_qty}"
                 )
 
-    total_area = payload.final_area + payload.extra_area
+    total_area = final_area + extra_area
     total_amount = (
-        payload.final_area * payload.approved_rate
-        + payload.extra_area * payload.extra_rate
+        final_area * approved_rate
+        + extra_area * extra_rate
     )
+    _validate_retention_against_subtotal(retention_amount, total_amount)
 
     create_data = payload.model_dump()
     create_data.pop("status", None)
@@ -300,6 +309,12 @@ async def update_measurement(
         or effective_retention < 0
     ):
         raise ValidationError("Measurement and certification values cannot be negative")
+
+    effective_total_amount = (
+        effective_final_area * effective_approved_rate
+        + effective_extra_area * effective_extra_rate
+    )
+    _validate_retention_against_subtotal(effective_retention, effective_total_amount)
 
     data = payload.model_dump(exclude_unset=True)
     data.pop("status", None)
