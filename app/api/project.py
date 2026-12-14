@@ -2293,6 +2293,25 @@ class TasksService:
             is_delayed=self._is_delayed(task=obj, current_date=date.today()),
         )
 
+    def _record_task_completed_log(
+        self,
+        db: AsyncSession,
+        *,
+        project_id: int,
+        task: m.Task,
+        performed_by: int,
+    ) -> None:
+        """Add an ActivityLog entry when a task transitions to COMPLETED."""
+        db.add(
+            ActivityLog(
+                action="TASK_COMPLETED",
+                entity="project",
+                entity_id=project_id,
+                performed_by=performed_by,
+                details={"message": f"Task '{task.title}' completed"},
+            )
+        )
+
     async def update_task_status(
         self,
         db: AsyncSession,
@@ -2303,6 +2322,7 @@ class TasksService:
         status: s.TaskStatus,
     ):
         obj = await _get_scoped_task(db, project_id, task_id, current_user, for_update=True)
+        was_completed = obj.status == s.TaskStatus.COMPLETED
 
         await self.tasks_repo.update_task(
             db,
@@ -2310,19 +2330,17 @@ class TasksService:
             data={"status": status},
         )
 
-        if (
+        is_now_completed = (
             (hasattr(status, "value") and status.value.upper() == "COMPLETED")
             or str(status).upper() == "COMPLETED"
             or str(status).upper() == "TASKSTATUS.COMPLETED"
-        ):
-            db.add(
-                ActivityLog(
-                    action="TASK_COMPLETED",
-                    entity="project",
-                    entity_id=project_id,
-                    performed_by=current_user.id,
-                    details={"message": f"Task '{obj.title}' completed"},
-                )
+        )
+        if is_now_completed and not was_completed:
+            self._record_task_completed_log(
+                db,
+                project_id=project_id,
+                task=obj,
+                performed_by=current_user.id,
             )
             await db.flush()
 
@@ -2364,24 +2382,44 @@ class TasksService:
             db, current_user=current_user, project_id=project_id, task=obj
         )
 
-        if payload.percentage < obj.completion_percentage:
+        new_pct = int(payload.percentage)
+        if new_pct < obj.completion_percentage:
             raise ValidationError("Progress cannot decrease")
 
         progress_obj = await self.progress_repo.create_progress(
             db,
             task_id=obj.id,
-            percentage=int(payload.percentage),
+            percentage=new_pct,
             remarks=payload.remarks,
             created_by_user_id=current_user.id,
         )
 
         await db.refresh(progress_obj)
 
+        update_data: dict = {"completion_percentage": new_pct}
+        current_status = obj.status
+        auto_completed = False
+        if current_status != s.TaskStatus.CANCELLED:
+            if new_pct >= 100 and current_status != s.TaskStatus.COMPLETED:
+                update_data["status"] = s.TaskStatus.COMPLETED
+                auto_completed = True
+            elif 0 < new_pct < 100 and current_status == s.TaskStatus.PLANNED:
+                update_data["status"] = s.TaskStatus.IN_PROGRESS
+
         await self.tasks_repo.update_task(
             db,
             obj=obj,
-            data={"completion_percentage": int(payload.percentage)},
+            data=update_data,
         )
+
+        if auto_completed:
+            self._record_task_completed_log(
+                db,
+                project_id=project_id,
+                task=obj,
+                performed_by=current_user.id,
+            )
+            await db.flush()
 
         return s.TaskProgressOut(
             id=progress_obj.id,
