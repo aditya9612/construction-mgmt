@@ -1445,20 +1445,57 @@ async def export_assets_pdf(
 # ===================== ISSUE REPORTS =====================
 
 
-@router.get("/issues/excel")
-async def export_issues_excel(
-    project_id: Optional[int] = Query(None, description="Filter by project ID"),
-    status: Optional[str] = Query(
-        None, description="Filter by status (e.g., OPEN, RESOLVED)"
-    ),
-    priority: Optional[str] = Query(
-        None, description="Filter by priority (e.g., HIGH, LOW)"
-    ),
-    start_date: Optional[date] = Query(None, description="Reported start date"),
-    end_date: Optional[date] = Query(None, description="Reported end date"),
-    current_user: User = Depends(require_roles(REPORT_READ_ROLES)),
-    db: AsyncSession = Depends(get_db_session),
+def _resolve_issue_enum_filter(raw_value: Optional[str], enum_cls):
+    """Normalize issue status/priority query filters across enum names and values."""
+    if raw_value is None:
+        return None
+    cleaned = raw_value.strip()
+    if not cleaned:
+        return None
+    upper = cleaned.upper()
+    if enum_cls is IssueStatus and upper == "RESOLVED":
+        return IssueStatus.CLOSED
+    for member in enum_cls:
+        if member.name.upper() == upper or str(member.value).upper() == upper:
+            return member
+    allowed = [str(m.value) for m in enum_cls]
+    raise HTTPException(
+        status_code=400,
+        detail=f"Invalid filter value '{raw_value}'. Allowed values: {', '.join(allowed)}.",
+    )
+
+
+def _compute_issue_summary_counts(issues) -> tuple[int, int, int]:
+    """Compute (open_count, resolved_count, high_priority_count) case-insensitively."""
+    open_count = 0
+    resolved_count = 0
+    high_priority_count = 0
+    for row in issues:
+        issue = row.Issue if hasattr(row, "Issue") else row[0]
+        status_val = str(getattr(issue.status, "value", issue.status) or "").upper()
+        if status_val in ("OPEN", "IN_PROGRESS"):
+            open_count += 1
+        elif status_val in ("RESOLVED", "CLOSED"):
+            resolved_count += 1
+
+        priority_val = str(getattr(issue.priority, "value", issue.priority) or "").upper()
+        if priority_val in ("HIGH", "CRITICAL"):
+            high_priority_count += 1
+    return open_count, resolved_count, high_priority_count
+
+
+async def _fetch_filtered_issues(
+    db: AsyncSession,
+    *,
+    current_user: User,
+    project_id: Optional[int],
+    status: Optional[str],
+    priority: Optional[str],
+    start_date: Optional[date],
+    end_date: Optional[date],
+    limit: Optional[int] = None,
 ):
+    """Fetch company-scoped issues with normalized status/priority filters."""
     if project_id:
         await assert_project_access(db, project_id=project_id, current_user=current_user)
 
@@ -1474,17 +1511,47 @@ async def export_issues_excel(
     if project_id:
         query = query.where(m.Issue.project_id == project_id)
     if status:
-        query = query.where(m.Issue.status == status)
+        status_filter = _resolve_issue_enum_filter(status, IssueStatus)
+        if status_filter is not None:
+            query = query.where(m.Issue.status == status_filter)
     if priority:
-        query = query.where(m.Issue.priority == priority)
+        priority_filter = _resolve_issue_enum_filter(priority, IssuePriority)
+        if priority_filter is not None:
+            query = query.where(m.Issue.priority == priority_filter)
     if start_date:
         query = query.where(m.Issue.reported_date >= start_date)
     if end_date:
         query = query.where(m.Issue.reported_date <= end_date)
 
     query = query.order_by(m.Issue.reported_date.desc())
-    result = await db.execute(query)
-    issues = result.all()
+    if limit is not None:
+        query = query.limit(limit)
+    return (await db.execute(query)).all()
+
+
+@router.get("/issues/excel")
+async def export_issues_excel(
+    project_id: Optional[int] = Query(None, description="Filter by project ID"),
+    status: Optional[str] = Query(
+        None, description="Filter by status (e.g., OPEN, RESOLVED)"
+    ),
+    priority: Optional[str] = Query(
+        None, description="Filter by priority (e.g., HIGH, LOW)"
+    ),
+    start_date: Optional[date] = Query(None, description="Reported start date"),
+    end_date: Optional[date] = Query(None, description="Reported end date"),
+    current_user: User = Depends(require_roles(REPORT_READ_ROLES)),
+    db: AsyncSession = Depends(get_db_session),
+):
+    issues = await _fetch_filtered_issues(
+        db,
+        current_user=current_user,
+        project_id=project_id,
+        status=status,
+        priority=priority,
+        start_date=start_date,
+        end_date=end_date,
+    )
 
     headers = [
         "Issue ID",
@@ -1499,9 +1566,6 @@ async def export_issues_excel(
         "Resolution Notes",
     ]
     rows = []
-    open_count = 0
-    resolved_count = 0
-    high_priority_count = 0
     for issue, project, user in issues:
         assigned_name = user.full_name if user else "Unassigned"
         rows.append(
@@ -1531,15 +1595,7 @@ async def export_issues_excel(
             ]
         )
 
-        status_val = str(getattr(issue.status, "value", issue.status)).upper()
-        if status_val in ("OPEN", "IN_PROGRESS"):
-            open_count += 1
-        elif status_val in ("RESOLVED", "CLOSED"):
-            resolved_count += 1
-
-        priority_val = str(getattr(issue.priority, "value", issue.priority)).upper()
-        if priority_val in ("HIGH", "CRITICAL"):
-            high_priority_count += 1
+    open_count, resolved_count, high_priority_count = _compute_issue_summary_counts(issues)
 
     eb = ExcelReportBuilder("Site Issue Log")
     eb.add_summary_row("Total Issues", len(rows))
@@ -1572,46 +1628,19 @@ async def export_issues_pdf(
     current_user: User = Depends(require_roles(REPORT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session),
 ):
-    query = (
-        select(m.Issue, m.Project, User)
-        .join(m.Project, m.Issue.project_id == m.Project.id)
-        .outerjoin(User, m.Issue.assigned_to == User.id)
+    issues = await _fetch_filtered_issues(
+        db,
+        current_user=current_user,
+        project_id=project_id,
+        status=status,
+        priority=priority,
+        start_date=start_date,
+        end_date=end_date,
+        limit=1000,
     )
-
-    if project_id:
-        query = query.where(m.Issue.project_id == project_id)
-    if status:
-        query = query.where(m.Issue.status == status)
-    if priority:
-        query = query.where(m.Issue.priority == priority)
-    if start_date:
-        query = query.where(m.Issue.reported_date >= start_date)
-    if end_date:
-        query = query.where(m.Issue.reported_date <= end_date)
-
-    query = query.order_by(m.Issue.reported_date.desc()).limit(1000)
-    result = await db.execute(query)
-    issues = result.all()
 
     total_issues = len(issues)
-    open_count = sum(
-        1
-        for i in issues
-        if str(getattr(i.Issue.status, "value", i.Issue.status))
-        in ["OPEN", "IN_PROGRESS"]
-    )
-    resolved_count = sum(
-        1
-        for i in issues
-        if str(getattr(i.Issue.status, "value", i.Issue.status))
-        in ["RESOLVED", "CLOSED"]
-    )
-    critical_count = sum(
-        1
-        for i in issues
-        if str(getattr(i.Issue.priority, "value", i.Issue.priority))
-        in ["HIGH", "CRITICAL"]
-    )
+    open_count, resolved_count, critical_count = _compute_issue_summary_counts(issues)
 
     b = PdfReportBuilder("Executive Site Issue Report", landscape_mode=True)
     filters_applied = (
@@ -1624,9 +1653,9 @@ async def export_issues_pdf(
         "SUMMARY",
         [
             f"<b>Total Issues:</b> {total_issues}",
-            f"Open/In-Progress: {open_count}",
-            f"Resolved/Closed: {resolved_count}",
-            f"High Priority: {critical_count}",
+            f"<b>Open Issues:</b> {open_count}",
+            f"<b>Resolved Issues:</b> {resolved_count}",
+            f"<b>High Priority:</b> {critical_count}",
         ],
     )
 
@@ -1659,7 +1688,7 @@ async def export_issues_pdf(
 
     b.add_section_table("ISSUE DETAILS", headers, rows)
 
-    stream = b.build()
+    stream = await run_in_threadpool(b.build)
 
     return StreamingResponse(
         stream,
