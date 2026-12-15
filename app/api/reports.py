@@ -5,7 +5,7 @@
 from app.models.final_measurement import FinalMeasurement
 import os
 from datetime import datetime
-from typing import Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 from starlette.concurrency import run_in_threadpool
 
 from reportlab.lib import colors
