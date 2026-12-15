@@ -51,7 +51,7 @@ from app.core.dependencies import (
     require_roles,
     require_permission,
 )
-from app.utils.common import assert_project_access, assert_task_project
+from app.utils.common import assert_project_access, assert_task_project, assert_users_active
 import shutil
 import uuid
 import os
@@ -99,26 +99,48 @@ from app.utils.common import (
 from app.utils.qr import generate_qr
 from app.models.labour import LabourProject
 
+_PROJECT_STATUS_LABELS = {
+    s.ProjectStatus.PLANNED: "Planned",
+    s.ProjectStatus.ONGOING: "Ongoing",
+    s.ProjectStatus.COMPLETED: "Completed",
+    s.ProjectStatus.ON_HOLD: "On Hold",
+    s.ProjectStatus.DELAYED: "Delayed",
+    s.ProjectStatus.CANCELLED: "Cancelled",
+}
+
+
 def compute_project_status(project):
+    """Return user-facing project status, treating overdue ONGOING projects as Delayed."""
     today = date.today()
-
-    if project.status == s.ProjectStatus.COMPLETED:
-        return "Completed"
-
-    if project.status == s.ProjectStatus.ON_HOLD:
-        return "On Hold"
-
-    if project.status == s.ProjectStatus.PLANNED:
-        return "Planned"
-
     if (
         project.status == s.ProjectStatus.ONGOING
         and project.end_date
         and today > project.end_date
     ):
         return "Delayed"
+    return _PROJECT_STATUS_LABELS.get(project.status, "Ongoing")
 
-    return "Ongoing"
+
+def _build_project_status_condition(status_value: s.ProjectStatus, today: date):
+    """Build SQLAlchemy filter predicate matching compute_project_status semantics."""
+    if status_value == s.ProjectStatus.DELAYED:
+        return or_(
+            m.Project.status == s.ProjectStatus.DELAYED,
+            and_(
+                m.Project.status == s.ProjectStatus.ONGOING,
+                m.Project.end_date.is_not(None),
+                m.Project.end_date < today,
+            ),
+        )
+    if status_value == s.ProjectStatus.ONGOING:
+        return and_(
+            m.Project.status == s.ProjectStatus.ONGOING,
+            or_(
+                m.Project.end_date.is_(None),
+                m.Project.end_date >= today,
+            ),
+        )
+    return m.Project.status == status_value
 
 
 def compute_milestone_status(milestone):
@@ -634,8 +656,9 @@ class ProjectsRepository:
             count_query = count_query.where(m.Project.project_name.ilike(like))
 
         if status:
-            query = query.where(m.Project.status == status)
-            count_query = count_query.where(m.Project.status == status)
+            cond = _build_project_status_condition(status, date.today())
+            query = query.where(cond)
+            count_query = count_query.where(cond)
 
         query = query.order_by(m.Project.id.desc()).limit(limit).offset(offset)
 
@@ -1130,17 +1153,7 @@ class ProjectsService:
         today = date.today()
 
         if status:
-
-            if status == s.ProjectStatus.DELAYED:
-
-                base_query = base_query.where(
-                    m.Project.status == s.ProjectStatus.ONGOING,
-                    m.Project.end_date.is_not(None),
-                    m.Project.end_date < today,
-                )
-
-            else:
-                base_query = base_query.where(m.Project.status == status)
+            base_query = base_query.where(_build_project_status_condition(status, today))
 
         count_query = select(func.count()).select_from(
             base_query.order_by(None).subquery()
@@ -1255,12 +1268,7 @@ class ProjectsService:
         if "project_name" in data and data["project_name"] is None:
             raise ValidationError("project_name cannot be null")
         if "status" in data:
-            allowed_statuses = [
-                s.ProjectStatus.PLANNED,
-                s.ProjectStatus.ONGOING,
-                s.ProjectStatus.ON_HOLD,
-                s.ProjectStatus.COMPLETED,
-            ]
+            allowed_statuses = list(s.ProjectStatus)
 
             if data["status"] not in allowed_statuses:
                 raise ValidationError("Invalid project status")
@@ -1503,6 +1511,8 @@ class ProjectMembersService:
         user = await db.scalar(user_query)
         if user is None:
             raise NotFoundError("User not found")
+
+        await assert_users_active(db, user_ids=[user_id], context="assign project to")
 
         existing = await self.members_repo.get_member(
             db,
@@ -1856,6 +1866,38 @@ class TasksService:
             task_icon=task.task_icon,
         )
 
+    async def _validate_task_assignees(
+        self,
+        db: AsyncSession,
+        current_user: User,
+        *,
+        project_id: int,
+        user_ids: list[int],
+    ) -> None:
+        """Ensure every task assignee exists in tenant, is active, and is a project member."""
+        if not user_ids:
+            return
+
+        for uid in user_ids:
+            user_query = select(User).where(User.id == uid)
+            if getattr(current_user, "is_super_admin", False) is not True:
+                user_query = user_query.where(User.company_id == current_user.company_id)
+            assigned_user = await db.scalar(user_query)
+            if assigned_user is None:
+                raise NotFoundError(f"User {uid} not found")
+
+        await assert_users_active(db, user_ids=user_ids, context="assign task to")
+
+        for uid in user_ids:
+            is_member = await db.scalar(
+                select(m.ProjectMember).where(
+                    m.ProjectMember.project_id == project_id,
+                    m.ProjectMember.user_id == uid,
+                )
+            )
+            if not is_member:
+                raise ValidationError(f"User {uid} not part of project")
+
     async def create_task(
         self,
         db: AsyncSession,
@@ -1919,23 +1961,13 @@ class TasksService:
 
         final_user_ids_list = list(final_user_ids)
 
-        # Validate all users
-        for uid in final_user_ids_list:
-            user_query = select(User).where(User.id == uid)
-            if getattr(current_user, "is_super_admin", False) is not True:
-                user_query = user_query.where(User.company_id == current_user.company_id)
-            assigned_user = await db.scalar(user_query)
-            if assigned_user is None:
-                raise NotFoundError(f"User {uid} not found")
-
-            is_member = await db.scalar(
-                select(m.ProjectMember).where(
-                    m.ProjectMember.project_id == project_id,
-                    m.ProjectMember.user_id == uid,
-                )
-            )
-            if not is_member:
-                raise ValidationError(f"User {uid} not part of project")
+        # Validate all users (tenant, active status, project membership)
+        await self._validate_task_assignees(
+            db,
+            current_user,
+            project_id=project_id,
+            user_ids=final_user_ids_list,
+        )
 
         data["created_by_user_id"] = current_user.id
 
@@ -2149,22 +2181,12 @@ class TasksService:
             if not final_user_ids_list:
                 raise ValidationError("assigned_user_ids cannot be empty")
 
-            for uid in final_user_ids_list:
-                user_query = select(User).where(User.id == uid)
-                if getattr(current_user, "is_super_admin", False) is not True:
-                    user_query = user_query.where(User.company_id == current_user.company_id)
-                assigned_user = await db.scalar(user_query)
-                if assigned_user is None:
-                    raise NotFoundError(f"User {uid} not found")
-
-                is_member = await db.scalar(
-                    select(m.ProjectMember).where(
-                        m.ProjectMember.project_id == project_id,
-                        m.ProjectMember.user_id == uid,
-                    )
-                )
-                if not is_member:
-                    raise ValidationError(f"User {uid} not part of project")
+            await self._validate_task_assignees(
+                db,
+                current_user,
+                project_id=project_id,
+                user_ids=final_user_ids_list,
+            )
 
         try:
             await self.tasks_repo.update_task(db, obj=obj, data=data)
@@ -2244,21 +2266,12 @@ class TasksService:
     ):
         obj = await _get_scoped_task(db, project_id, task_id, current_user, for_update=True)
 
-        user_query = select(User).where(User.id == new_user_id)
-        if getattr(current_user, "is_super_admin", False) is not True:
-            user_query = user_query.where(User.company_id == current_user.company_id)
-        new_user = await db.scalar(user_query)
-        if not new_user:
-            raise NotFoundError("User not found")
-
-        is_member = await db.scalar(
-            select(m.ProjectMember).where(
-                m.ProjectMember.project_id == project_id,
-                m.ProjectMember.user_id == new_user_id,
-            )
+        await self._validate_task_assignees(
+            db,
+            current_user,
+            project_id=project_id,
+            user_ids=[new_user_id],
         )
-        if not is_member:
-            raise ValidationError("User not part of project")
 
         # Overwrite assignments with this single new user
         await db.execute(
@@ -2285,6 +2298,25 @@ class TasksService:
             is_delayed=self._is_delayed(task=obj, current_date=date.today()),
         )
 
+    def _record_task_completed_log(
+        self,
+        db: AsyncSession,
+        *,
+        project_id: int,
+        task: m.Task,
+        performed_by: int,
+    ) -> None:
+        """Add an ActivityLog entry when a task transitions to COMPLETED."""
+        db.add(
+            ActivityLog(
+                action="TASK_COMPLETED",
+                entity="project",
+                entity_id=project_id,
+                performed_by=performed_by,
+                details={"message": f"Task '{task.title}' completed"},
+            )
+        )
+
     async def update_task_status(
         self,
         db: AsyncSession,
@@ -2295,6 +2327,7 @@ class TasksService:
         status: s.TaskStatus,
     ):
         obj = await _get_scoped_task(db, project_id, task_id, current_user, for_update=True)
+        was_completed = obj.status == s.TaskStatus.COMPLETED
 
         await self.tasks_repo.update_task(
             db,
@@ -2302,19 +2335,17 @@ class TasksService:
             data={"status": status},
         )
 
-        if (
+        is_now_completed = (
             (hasattr(status, "value") and status.value.upper() == "COMPLETED")
             or str(status).upper() == "COMPLETED"
             or str(status).upper() == "TASKSTATUS.COMPLETED"
-        ):
-            db.add(
-                ActivityLog(
-                    action="TASK_COMPLETED",
-                    entity="project",
-                    entity_id=project_id,
-                    performed_by=current_user.id,
-                    details={"message": f"Task '{obj.title}' completed"},
-                )
+        )
+        if is_now_completed and not was_completed:
+            self._record_task_completed_log(
+                db,
+                project_id=project_id,
+                task=obj,
+                performed_by=current_user.id,
             )
             await db.flush()
 
@@ -2356,24 +2387,44 @@ class TasksService:
             db, current_user=current_user, project_id=project_id, task=obj
         )
 
-        if payload.percentage < obj.completion_percentage:
+        new_pct = int(payload.percentage)
+        if new_pct < obj.completion_percentage:
             raise ValidationError("Progress cannot decrease")
 
         progress_obj = await self.progress_repo.create_progress(
             db,
             task_id=obj.id,
-            percentage=int(payload.percentage),
+            percentage=new_pct,
             remarks=payload.remarks,
             created_by_user_id=current_user.id,
         )
 
         await db.refresh(progress_obj)
 
+        update_data: dict = {"completion_percentage": new_pct}
+        current_status = obj.status
+        auto_completed = False
+        if current_status != s.TaskStatus.CANCELLED:
+            if new_pct >= 100 and current_status != s.TaskStatus.COMPLETED:
+                update_data["status"] = s.TaskStatus.COMPLETED
+                auto_completed = True
+            elif 0 < new_pct < 100 and current_status == s.TaskStatus.PLANNED:
+                update_data["status"] = s.TaskStatus.IN_PROGRESS
+
         await self.tasks_repo.update_task(
             db,
             obj=obj,
-            data={"completion_percentage": int(payload.percentage)},
+            data=update_data,
         )
+
+        if auto_completed:
+            self._record_task_completed_log(
+                db,
+                project_id=project_id,
+                task=obj,
+                performed_by=current_user.id,
+            )
+            await db.flush()
 
         return s.TaskProgressOut(
             id=progress_obj.id,
@@ -3583,13 +3634,13 @@ async def projects_module_summary(
     # 1. Summary
     q_total = select(func.count(m.Project.id))
     q_ongoing = select(func.count(m.Project.id)).where(
-        m.Project.status == ProjectStatus.ONGOING.value
+        _build_project_status_condition(s.ProjectStatus.ONGOING, today)
     )
     q_completed = select(func.count(m.Project.id)).where(
         m.Project.status == ProjectStatus.COMPLETED.value
     )
     q_delayed = select(func.count(m.Project.id)).where(
-        m.Project.status == ProjectStatus.ONGOING.value, m.Project.end_date < today
+        _build_project_status_condition(s.ProjectStatus.DELAYED, today)
     )
 
     if getattr(current_user, "is_super_admin", False) is not True:
@@ -3823,9 +3874,12 @@ async def get_project_health_score(
 
     score = 100
     if (
-        project.status == ProjectStatus.ONGOING.value
-        and project.end_date
-        and project.end_date < date.today()
+        project.status == ProjectStatus.DELAYED.value
+        or (
+            project.status == ProjectStatus.ONGOING.value
+            and project.end_date
+            and project.end_date < date.today()
+        )
     ):
         score -= 20
     elif project.status == ProjectStatus.ON_HOLD.value:
@@ -9749,6 +9803,79 @@ drawing_router = APIRouter(prefix="/drawings", tags=["Drawings"])
 
 
 # ===================== DRAWING FOLDERS =====================
+async def _serialize_drawings_out(
+    db: AsyncSession,
+    drawings: list[m.DrawingDocument],
+) -> list[s.DrawingOut]:
+    """Serialize DrawingDocument rows with uploaded_by_user_id & uploaded_by_name (Approval fallback)."""
+    if not drawings:
+        return []
+
+    fallback_ids = [d.id for d in drawings if d.uploaded_by_user_id is None]
+    approval_user_by_drawing: dict[int, int] = {}
+    if fallback_ids:
+        app_rows = (
+            await db.execute(
+                select(Approval.entity_id, Approval.requested_by)
+                .where(
+                    Approval.entity_type == "drawing",
+                    Approval.entity_id.in_(fallback_ids),
+                    Approval.requested_by.isnot(None),
+                )
+                .order_by(Approval.id.asc())
+            )
+        ).all()
+        for ent_id, req_by in app_rows:
+            if ent_id not in approval_user_by_drawing and req_by is not None:
+                approval_user_by_drawing[ent_id] = req_by
+
+    resolved_uid_by_drawing: dict[int, Optional[int]] = {}
+    all_user_ids: set[int] = set()
+    for d in drawings:
+        uid = (
+            d.uploaded_by_user_id
+            if d.uploaded_by_user_id is not None
+            else approval_user_by_drawing.get(d.id)
+        )
+        resolved_uid_by_drawing[d.id] = uid
+        if uid is not None:
+            all_user_ids.add(uid)
+
+    user_name_by_id: dict[int, str] = {}
+    if all_user_ids:
+        u_rows = (
+            await db.execute(
+                select(User.id, User.full_name, User.email).where(User.id.in_(all_user_ids))
+            )
+        ).all()
+        for uid, full_name, email in u_rows:
+            display = (full_name or "").strip() or (email or "")
+            if display:
+                user_name_by_id[uid] = display
+
+    serialized: list[s.DrawingOut] = []
+    for d in drawings:
+        uid = resolved_uid_by_drawing.get(d.id)
+        serialized.append(
+            s.DrawingOut(
+                id=d.id,
+                project_id=d.project_id,
+                drawing_name=d.drawing_name,
+                version=d.version,
+                date=d.date,
+                remarks=d.remarks,
+                file_url=d.file_url,
+                is_folder=bool(d.is_folder),
+                parent_id=d.parent_id,
+                approval_status=d.approval_status,
+                approval_id=d.approval_id,
+                uploaded_by_user_id=uid,
+                uploaded_by_name=user_name_by_id.get(uid) if uid is not None else None,
+            )
+        )
+    return serialized
+
+
 @drawing_router.post("/folders", response_model=s.DrawingFolderOut)
 async def create_folder(
     data: s.DrawingFolderCreate,
@@ -9764,11 +9891,16 @@ async def create_folder(
         parent_id=data.parent_id,
         approval_status=DocumentStatus.APPROVED,
         is_latest_version=True,
+        uploaded_by_user_id=current_user.id,
     )
 
     db.add(obj)
     await db.commit()
     await db.refresh(obj)
+
+    uploader_name = (getattr(current_user, "full_name", None) or "").strip() or getattr(
+        current_user, "email", None
+    )
 
     return s.DrawingFolderOut(
         id=obj.id,
@@ -9776,6 +9908,8 @@ async def create_folder(
         folder_name=obj.drawing_name,
         parent_id=obj.parent_id,
         is_folder=obj.is_folder,
+        uploaded_by_user_id=obj.uploaded_by_user_id,
+        uploaded_by_name=uploader_name,
     )
 
 
@@ -9882,6 +10016,7 @@ async def upload_drawing(
             is_latest_version=True,
             parent_id=parent_id,
             is_folder=False,
+            uploaded_by_user_id=current_user.id,
         )
 
         db.add(obj)
@@ -9910,7 +10045,7 @@ async def upload_drawing(
 
         await db.refresh(obj)
 
-        return obj
+        return (await _serialize_drawings_out(db, [obj]))[0]
 
     except IntegrityError as exc:
 
@@ -10039,7 +10174,7 @@ async def update_drawing(
 
     await db.refresh(obj)
 
-    return obj
+    return (await _serialize_drawings_out(db, [obj]))[0]
 
 
 # ===================== Approval History =====================
@@ -10147,8 +10282,9 @@ async def list_drawings(
     result = await db.execute(stmt)
     items = result.scalars().all()
     total = await db.scalar(count_stmt)
+    serialized_items = await _serialize_drawings_out(db, items)
     return PaginatedResponse[s.DrawingOut](
-        items=items,
+        items=serialized_items,
         meta=PaginationMeta(
             total=total or 0,
             limit=limit,
@@ -10193,7 +10329,7 @@ async def get_versions(
 
     drawings = result.scalars().all()
 
-    return drawings
+    return await _serialize_drawings_out(db, drawings)
 
 
 # ===================== Latest =====================
@@ -10232,7 +10368,7 @@ async def get_latest(
     if not drawings:
         raise HTTPException(status_code=404, detail="No drawings found")
 
-    return drawings
+    return await _serialize_drawings_out(db, drawings)
 
 
 # ===================== Delete =====================

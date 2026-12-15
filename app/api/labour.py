@@ -125,6 +125,66 @@ VERSION_KEY = "cache_version:labour"
 ATTENDANCE_VERSION_KEY = "cache_version:labour_attendance"
 
 
+async def _validate_unique_labour_contact(
+    db: AsyncSession,
+    *,
+    email: Optional[str] = None,
+    mobile_number: Optional[str] = None,
+    exclude_labour_id: Optional[int] = None,
+    exclude_user_id: Optional[int] = None,
+) -> None:
+    """Ensure email (when provided) and mobile_number do not collide with existing User/Labour records."""
+    if email:
+        normalized_email = str(email).strip().lower()
+        user_email_stmt = select(User.id).where(User.email == normalized_email)
+        if exclude_user_id is not None:
+            user_email_stmt = user_email_stmt.where(User.id != exclude_user_id)
+        labour_email_stmt = select(Labour.id).where(Labour.email == normalized_email)
+        if exclude_labour_id is not None:
+            labour_email_stmt = labour_email_stmt.where(Labour.id != exclude_labour_id)
+
+        if (await db.scalar(user_email_stmt)) or (await db.scalar(labour_email_stmt)):
+            raise HTTPException(
+                status_code=400, detail="User with this email already exists"
+            )
+
+    if mobile_number:
+        normalized_mobile = str(mobile_number).strip()
+        user_mobile_stmt = select(User.id).where(User.mobile == normalized_mobile)
+        if exclude_user_id is not None:
+            user_mobile_stmt = user_mobile_stmt.where(User.id != exclude_user_id)
+        labour_mobile_stmt = select(Labour.id).where(
+            Labour.mobile_number == normalized_mobile
+        )
+        if exclude_labour_id is not None:
+            labour_mobile_stmt = labour_mobile_stmt.where(
+                Labour.id != exclude_labour_id
+            )
+
+        if (await db.scalar(user_mobile_stmt)) or (await db.scalar(labour_mobile_stmt)):
+            raise HTTPException(
+                status_code=400, detail="User with this mobile number already exists"
+            )
+
+
+def _raise_labour_integrity_error(exc: IntegrityError) -> bool:
+    """Map DB IntegrityError constraints to specific 400 errors; return True only for retryable worker_code conflicts."""
+    orig_str = str(getattr(exc, "orig", None) or exc).lower()
+    if "worker_code" in orig_str:
+        return True
+    if "ix_users_mobile" in orig_str or "ix_labour_mobile" in orig_str or "mobile" in orig_str:
+        raise HTTPException(
+            status_code=400, detail="User with this mobile number already exists"
+        )
+    if "ix_users_email" in orig_str or "ix_labour_email" in orig_str or "email" in orig_str:
+        raise HTTPException(
+            status_code=400, detail="User with this email already exists"
+        )
+    raise HTTPException(
+        status_code=400, detail="Duplicate or invalid labour details."
+    )
+
+
 @router.post("", response_model=s.LabourOut)
 async def create_labour(
     payload: s.LabourCreate = Depends(),
@@ -144,14 +204,15 @@ async def create_labour(
     current_user_company_id = current_user.company_id
     current_user_id = current_user.id
 
-    if payload.email:
-        existing_user = await db.scalar(select(User).where(User.email == payload.email))
-        if existing_user:
-            raise HTTPException(
-                status_code=400, detail="User with this email already exists"
-            )
+    await _validate_unique_labour_contact(
+        db,
+        email=payload.email,
+        mobile_number=payload.mobile_number,
+    )
 
     data = payload.model_dump(exclude_unset=True)
+    if data.get("email"):
+        data["email"] = str(data["email"]).strip().lower()
 
     # PROFILE IMAGE
     image_path = None
@@ -257,15 +318,9 @@ async def create_labour(
 
         except IntegrityError as e:
             await db.rollback()
-            error_str = str(e).lower()
-            if "email" in error_str or "users.ix_users_email" in error_str:
-                raise HTTPException(
-                    status_code=400, detail="User with this email already exists"
-                )
-
-            logger.warning(f"Labour creation retry due to integrity error: {e}")
-
-            continue
+            if _raise_labour_integrity_error(e):
+                logger.warning(f"Labour creation retry due to worker_code conflict: {e}")
+                continue
 
     raise Exception("Failed to create labour")
 
@@ -560,7 +615,7 @@ async def update_labour(
     pan_number: Optional[str] = Form(None),
     labour_name: Optional[str] = Form(None),
     mobile_number: Optional[str] = Form(None),
-    email: Optional[EmailStr] = Form(None),
+    email: s.OptionalNormalizedEmail = Form(None),
     address: Optional[str] = Form(None),
     labour_type_id: Optional[int] = Form(None),
     custom_daily_wage_rate: Optional[Decimal] = Form(None),
@@ -628,6 +683,16 @@ async def update_labour(
     }
 
     data = {k: v for k, v in data.items() if v is not None}
+    if "email" in data:
+        data["email"] = str(data["email"]).strip().lower()
+
+    await _validate_unique_labour_contact(
+        db,
+        email=data.get("email"),
+        mobile_number=data.get("mobile_number"),
+        exclude_labour_id=obj.id,
+        exclude_user_id=obj.user_id,
+    )
 
     # Labour Type validation
     if labour_type_id is not None:
@@ -696,7 +761,11 @@ async def update_labour(
             if "address" in data:
                 user.address = data["address"]
 
-    await db.flush()
+    try:
+        await db.flush()
+    except IntegrityError as e:
+        await db.rollback()
+        _raise_labour_integrity_error(e)
 
     await db.refresh(
         obj,

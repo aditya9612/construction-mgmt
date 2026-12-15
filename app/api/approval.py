@@ -525,12 +525,14 @@ async def approve(
         entity.status = "APPROVED"
 
     elif entity_type_lower == "purchase_order":
+        from app.services.po_service import apply_purchase_order_approval
+
         if entity.status != "PENDING":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Cannot approve PO. Current status is {entity.status}",
             )
-        entity.status = "APPROVED"
+        await apply_purchase_order_approval(db, po=entity, user_id=current_user.id)
 
     elif entity_type_lower == "document":
         entity.status = DocumentStatus.APPROVED

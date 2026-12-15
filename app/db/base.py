@@ -17,7 +17,7 @@ from app.models.material import Material  # noqa: F401
 from app.models.material import MaterialUsage 
 from app.models.material import MaterialTransaction  # noqa: F401
 from app.models.material import MaterialLedger  # noqa: F401
-from app.models.material import Supplier  # noqa: F401
+from app.models.material import Supplier, SupplierMaterial  # noqa: F401
 from app.models.material import PurchaseOrder  # noqa: F401
 from app.models.material import MaterialTransfer  # noqa: F401
 from app.models.purchase_order import PurchaseOrderItem  # noqa: F401

@@ -147,7 +147,9 @@ async def generate_business_id(
     For MAT material codes, delegates to the atomic database sequence service
     to guarantee race-condition free sequential allocation across concurrent requests.
     """
-    if prefix == "MAT" and column_name == "material_code":
+    if (prefix == "MAT" and column_name == "material_code") or (
+        prefix == "OWN" and column_name == "owner_code"
+    ):
         from app.services.sequence_service import allocate_material_code
         return await allocate_material_code(db=db, prefix=prefix, padding=padding)
 
@@ -256,3 +258,63 @@ async def generate_readable_master_code(
     next_number = last_number + 1
 
     return f"{base_prefix}{str(next_number).zfill(padding)}"
+
+
+async def assert_users_active(
+    db: AsyncSession,
+    *,
+    user_ids: list[int],
+    context: str = "assign task to",
+) -> None:
+    """Reject deactivated/deleted users and any linked Labour whose status is not Active."""
+    unique_ids = list(dict.fromkeys(uid for uid in user_ids if uid is not None))
+    if not unique_ids:
+        return
+
+    from app.core.enums import LabourStatus
+    from app.models.labour import Labour
+    from app.utils.helpers import ValidationError
+
+    users = (
+        await db.execute(select(User).where(User.id.in_(unique_ids)))
+    ).scalars().all()
+    users_by_id = {u.id: u for u in users}
+
+    labours = (
+        await db.execute(select(Labour).where(Labour.user_id.in_(unique_ids)))
+    ).scalars().all()
+    labour_by_uid = {lab.user_id: lab for lab in labours if lab.user_id is not None}
+
+    inactive_names: list[str] = []
+    for uid in unique_ids:
+        user = users_by_id.get(uid)
+        labour = labour_by_uid.get(uid)
+
+        user_inactive = user is not None and (
+            getattr(user, "is_deleted", False) or not bool(user.is_active)
+        )
+        labour_status = (
+            labour.status.value
+            if labour is not None and hasattr(labour.status, "value")
+            else (
+                str(labour.status)
+                if labour is not None and labour.status is not None
+                else None
+            )
+        )
+        labour_inactive = (
+            labour is not None and labour_status != LabourStatus.ACTIVE.value
+        )
+
+        if user_inactive or labour_inactive:
+            display = (
+                (labour.labour_name if labour is not None and labour.labour_name else None)
+                or (user.full_name if user is not None and user.full_name else None)
+                or f"ID {uid}"
+            )
+            inactive_names.append(f"{display} (user_id={uid})")
+
+    if inactive_names:
+        raise ValidationError(
+            f"Cannot {context} inactive user/labour: {', '.join(inactive_names)}"
+        )

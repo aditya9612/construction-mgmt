@@ -1116,6 +1116,13 @@ class DrawingDocument(Base, TimestampMixin):
         index=True,
     )
 
+    uploaded_by_user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
     # ================= VERSION CONTROL =================
 
     is_latest_version = Column(
@@ -1138,6 +1145,12 @@ class DrawingDocument(Base, TimestampMixin):
     approval = relationship(
         "Approval",
         foreign_keys=[approval_id],
+    )
+
+    uploaded_by_user = relationship(
+        "User",
+        foreign_keys=[uploaded_by_user_id],
+        lazy="selectin",
     )
 
     # ================= CONSTRAINTS / INDEXES =================

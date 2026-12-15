@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, EmailStr
+from pydantic import BaseModel, Field, EmailStr, field_validator
 from typing import Optional, List
 from datetime import datetime
 
@@ -39,6 +39,14 @@ class DummyQuotationItemCreate(BaseModel):
     rate: float = Field(0, ge=0)
     measurements: List[DummyMeasurementCreate] = []
 
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, v: str) -> str:
+        stripped = v.strip()
+        if not stripped:
+            raise ValueError("Item title cannot be empty")
+        return stripped
+
 class DummyQuotationItemOut(BaseModel):
     id: int
     title: str
@@ -72,7 +80,14 @@ class CreateDummyQuotation(BaseModel):
     
     notes: Optional[str] = None
     
-    items: List[DummyQuotationItemCreate] = []
+    items: List[DummyQuotationItemCreate]
+
+    @field_validator("items")
+    @classmethod
+    def validate_items_non_empty(cls, v: List[DummyQuotationItemCreate]) -> List[DummyQuotationItemCreate]:
+        if not v:
+            raise ValueError("Please add at least one item")
+        return v
 
 
 class UpdateDummyQuotation(BaseModel):
@@ -92,6 +107,15 @@ class UpdateDummyQuotation(BaseModel):
     notes: Optional[str] = None
     
     items: Optional[List[DummyQuotationItemCreate]] = None
+
+    @field_validator("items")
+    @classmethod
+    def validate_optional_items_non_empty(
+        cls, v: Optional[List[DummyQuotationItemCreate]]
+    ) -> Optional[List[DummyQuotationItemCreate]]:
+        if v is not None and len(v) == 0:
+            raise ValueError("Please add at least one item")
+        return v
 
 
 class DummyQuotationOut(BaseModel):

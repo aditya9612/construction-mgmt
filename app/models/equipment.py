@@ -415,6 +415,11 @@ class EquipmentRental(Base, TimestampMixin):
         nullable=True,
     )
 
+    total_hours: Mapped[Optional[Decimal]] = mapped_column(
+        DECIMAL(10, 2),
+        nullable=True,
+    )
+
     is_completed: Mapped[bool] = mapped_column(
         Boolean,
         default=False,

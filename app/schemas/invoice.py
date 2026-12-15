@@ -1,3 +1,4 @@
+from enum import Enum
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing import Optional
 from decimal import Decimal
@@ -7,7 +8,15 @@ from app.core.enums import (
     InvoiceType,
     InvoiceSourceType,
 )
-from decimal import Decimal
+
+
+class InvoiceSortBy(str, Enum):
+    ID = "id"
+    INVOICE_DATE = "invoice_date"
+    CREATED_AT = "created_at"
+    UPDATED_AT = "updated_at"
+    TOTAL_AMOUNT = "total_amount"
+    PENDING_AMOUNT = "pending_amount"
 
 
 class InvoiceBase(BaseModel):

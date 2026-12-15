@@ -1,4 +1,5 @@
 import logging
+import math
 from decimal import Decimal
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, File, UploadFile, Form
@@ -23,7 +24,7 @@ from app.schemas.user import (
     ProxyBulkCheckOutForm,
 )
 from datetime import datetime, date, timedelta, timezone
-from app.utils.common import assert_project_access
+from app.utils.common import assert_project_access, assert_users_active
 from app.utils.helpers import calculate_distance
 from app.utils.timezone import get_naive_utc_now, localize_datetime, make_naive_utc
 from app.core.validators import (
@@ -48,23 +49,78 @@ APPROVE_ROLES = ["Admin", "ProjectManager", "SiteEngineer"]
 UPLOAD_DIR = "uploads/attendance"
 
 
+def _validate_gps_coordinates(
+    latitude: float,
+    longitude: float,
+    *,
+    context: str,
+) -> None:
+    """Validate finite WGS-84 latitude/longitude bounds for attendance events."""
+    if not math.isfinite(latitude) or latitude < -90.0 or latitude > 90.0:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{context} latitude must be a valid number between -90 and 90.",
+        )
+    if not math.isfinite(longitude) or longitude < -180.0 or longitude > 180.0:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{context} longitude must be a valid number between -180 and 180.",
+        )
+
+
+async def _validate_required_attendance_image(
+    image: Optional[UploadFile],
+    *,
+    field_label: str,
+) -> UploadFile:
+    """Ensure an attendance image UploadFile is present, named, and non-empty."""
+    if image is None or not (image.filename or "").strip():
+        raise HTTPException(
+            status_code=422,
+            detail=f"{field_label} is required.",
+        )
+    first_byte = await image.read(1)
+    await image.seek(0)
+    if not first_byte:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{field_label} cannot be an empty file.",
+        )
+    return image
+
+
 # ===================== CHECK-IN =====================
 
 
 @router.post("/check-in", response_model=UserAttendanceOut)
 async def check_in(
-    project_id: Optional[int] = Form(None),
-    check_in_latitude: Optional[float] = Form(None),
-    check_in_longitude: Optional[float] = Form(None),
+    project_id: int = Form(..., gt=0),
+    check_in_latitude: float = Form(...),
+    check_in_longitude: float = Form(...),
     check_in_address: Optional[str] = Form(None),
     task_id: Optional[int] = Form(None),
     task_description: Optional[str] = Form(None),
     remarks: Optional[str] = Form(None),
     work_location_type: Optional[str] = Form(None),
-    check_in_image: Optional[UploadFile] = File(None),
+    check_in_image: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ):
+    _validate_gps_coordinates(
+        check_in_latitude,
+        check_in_longitude,
+        context="Check-in",
+    )
+    await _validate_required_attendance_image(
+        check_in_image,
+        field_label="Check-in image",
+    )
+    await assert_users_active(
+        db,
+        user_ids=[current_user.id],
+        context="mark attendance for",
+    )
+
     # Auto-generate UTC in_time
     actual_in_time = get_naive_utc_now()
 
@@ -92,63 +148,58 @@ async def check_in(
     is_late = False
     late_minutes = 0
 
-    if project_id:
-        await assert_project_access(db, project_id=project_id, current_user=current_user)
-        project_result = await db.execute(
-            select(Project).where(Project.id == project_id)
-        )
-        project = project_result.scalars().first()
-        if project:
-            # Geofencing Check - bypass if WFH
-            if (
-                work_location_type != "WFH"
-                and project.latitude is not None
-                and project.longitude is not None
-                and check_in_latitude is not None
-                and check_in_longitude is not None
-            ):
-                dist = calculate_distance(
-                    lat1=check_in_latitude,
-                    lon1=check_in_longitude,
-                    lat2=project.latitude,
-                    lon2=project.longitude,
+    await assert_project_access(db, project_id=project_id, current_user=current_user)
+    project_result = await db.execute(
+        select(Project).where(Project.id == project_id)
+    )
+    project = project_result.scalars().first()
+    if project:
+        # Geofencing Check - bypass if WFH
+        if (
+            work_location_type != "WFH"
+            and project.latitude is not None
+            and project.longitude is not None
+        ):
+            dist = calculate_distance(
+                lat1=check_in_latitude,
+                lon1=check_in_longitude,
+                lat2=project.latitude,
+                lon2=project.longitude,
+            )
+            if dist > 200:
+                is_outside_geofence = True
+
+        # Late Detection Logic
+        if project.shift_start_time:
+
+            shift_start_dt_local = datetime.combine(
+                attendance_date, project.shift_start_time
+            )
+
+            actual_in_time_aware = actual_in_time.replace(tzinfo=timezone.utc)
+            actual_in_time_local = localize_datetime(actual_in_time_aware).replace(
+                tzinfo=None
+            )
+
+            grace_mins = project.grace_period_minutes or 15
+
+            shift_start_with_grace = shift_start_dt_local + timedelta(
+                minutes=grace_mins
+            )
+
+            if actual_in_time_local > shift_start_with_grace:
+
+                is_late = True
+
+                late_minutes = int(
+                    (actual_in_time_local - shift_start_dt_local).total_seconds()
+                    / 60
                 )
-                if dist > 200:
-                    is_outside_geofence = True
 
-            # Late Detection Logic
-            if project.shift_start_time:
-
-                shift_start_dt_local = datetime.combine(
-                    attendance_date, project.shift_start_time
-                )
-
-                actual_in_time_aware = actual_in_time.replace(tzinfo=timezone.utc)
-                actual_in_time_local = localize_datetime(actual_in_time_aware).replace(
-                    tzinfo=None
-                )
-
-                grace_mins = project.grace_period_minutes or 15
-
-                shift_start_with_grace = shift_start_dt_local + timedelta(
-                    minutes=grace_mins
-                )
-
-                if actual_in_time_local > shift_start_with_grace:
-
-                    is_late = True
-
-                    late_minutes = int(
-                        (actual_in_time_local - shift_start_dt_local).total_seconds()
-                        / 60
-                    )
-
-    # Save check-in image if uploaded
-    check_in_image_path = None
-    if check_in_image and check_in_image.filename:
-        check_in_image_path = await validate_and_save_image(
-            check_in_image, UPLOAD_DIR, "checkin"
-        )
+    # Save validated mandatory check-in image
+    check_in_image_path = await validate_and_save_image(
+        check_in_image, UPLOAD_DIR, "checkin"
+    )
 
     attendance = UserAttendance(
         user_id=current_user.id,
@@ -180,16 +231,32 @@ async def check_in(
 @router.put("/check-out/{attendance_id}", response_model=UserAttendanceOut)
 async def check_out(
     attendance_id: int,
-    check_out_latitude: Optional[float] = Form(None),
-    check_out_longitude: Optional[float] = Form(None),
+    check_out_latitude: float = Form(...),
+    check_out_longitude: float = Form(...),
     check_out_address: Optional[str] = Form(None),
     work_summary: str = Form(...),
     task_deadline_reason: Optional[str] = Form(None),
     work_report_pdf: Optional[UploadFile] = File(None),
-    check_out_image: Optional[UploadFile] = File(None),
+    check_out_image: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ):
+    _validate_gps_coordinates(
+        check_out_latitude,
+        check_out_longitude,
+        context="Check-out",
+    )
+    if not work_summary or not work_summary.strip():
+        raise HTTPException(
+            status_code=422,
+            detail="work_summary is required.",
+        )
+    work_summary = work_summary.strip()
+    await _validate_required_attendance_image(
+        check_out_image,
+        field_label="Check-out image",
+    )
+
     result = await db.execute(
         select(UserAttendance).where(
             UserAttendance.id == attendance_id,
@@ -237,12 +304,10 @@ async def check_out(
                     (shift_end_dt_local - actual_out_time_local).total_seconds() / 60
                 )
 
-    # Save check-out image if uploaded
-    check_out_image_path = None
-    if check_out_image and check_out_image.filename:
-        check_out_image_path = await validate_and_save_image(
-            check_out_image, UPLOAD_DIR, "checkout"
-        )
+    # Save validated mandatory check-out image
+    check_out_image_path = await validate_and_save_image(
+        check_out_image, UPLOAD_DIR, "checkout"
+    )
 
     attendance.out_time = actual_out_time
     attendance.check_out_image = check_out_image_path
@@ -661,14 +726,35 @@ async def proxy_check_in(
     if payload.project_id:
         await assert_project_access(db, project_id=payload.project_id, current_user=current_user)
 
+    unique_user_ids = list(dict.fromkeys(payload.user_ids))
 
-    if current_user.company_id:
-        users = (await db.execute(select(User.id).where(User.id.in_(payload.user_ids), User.company_id == current_user.company_id))).scalars().all()
-        if len(users) != len(payload.user_ids):
+    if current_user.company_id and unique_user_ids:
+        users = (
+            await db.execute(
+                select(User.id).where(
+                    User.id.in_(unique_user_ids),
+                    User.company_id == current_user.company_id,
+                )
+            )
+        ).scalars().all()
+        if len(users) != len(unique_user_ids):
             raise HTTPException(status_code=403, detail="Cross-tenant proxy check-in not allowed")
 
+    if unique_user_ids:
+        existing_user_count = await db.scalar(
+            select(func.count()).select_from(User).where(User.id.in_(unique_user_ids))
+        )
+        if int(existing_user_count or 0) != len(unique_user_ids):
+            raise HTTPException(status_code=404, detail="One or more users not found")
+
+    await assert_users_active(
+        db,
+        user_ids=unique_user_ids,
+        context="mark bulk attendance for",
+    )
+
     checked_in_count = 0
-    for uid in payload.user_ids:
+    for uid in unique_user_ids:
         # Check if already checked in today
         result = await db.execute(
             select(UserAttendance).where(

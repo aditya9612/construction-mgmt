@@ -3,14 +3,14 @@ from app.schemas.base import PaginatedResponse, PaginationMeta
 from app.schemas.accountant import FixedAssetOut
 from decimal import Decimal
 from datetime import date, datetime
-from typing import Optional
+from typing import List, Optional
 
 from fastapi.responses import FileResponse, StreamingResponse
 from app.models.accountant import RedevelopmentOffer
 from app.schemas.accountant import OfferCreate, OfferOut
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, extract
+from sqlalchemy import select, func, extract, case, or_
 from app.core.enums import AccountType, PaymentMode, PettyCashTransactionType
 from app.models.accountant import Account, FixedAsset, JournalEntry, JournalLine, BankTransaction, FundTransfer, GSTReturn, BankAccount, TDSDeduction, VendorBill, PettyCashTransaction, PaymentVoucher
 from app.schemas.accountant import (
@@ -23,6 +23,9 @@ from app.schemas.accountant import (
     JournalEntryCreate,
     PayablePaymentRequest,
     ReceiptCreate,
+    ReceiptCreateOut,
+    ReceiptOut,
+    ReceiptSummaryOut,
     BankTransactionCreate, BankTransactionOut,
     FundTransferCreate, FundTransferOut,
     GSTReturnCreate, GSTReturnOut, GSTReturnUpdate,
@@ -571,19 +574,29 @@ async def import_accounts(
         name_idx = 0
         code_idx = 1
         type_idx = 2
-        parent_idx = 3
+        parent_idx: Optional[int] = None
 
         header_clean = [h.strip().lower().lstrip("\ufeff") for h in header]
+        parent_header_names = (
+            "parent account",
+            "parent_account",
+            "parent_id",
+            "parentid",
+            "parent",
+        )
+        for p_hdr in parent_header_names:
+            if p_hdr in header_clean:
+                parent_idx = header_clean.index(p_hdr)
+                break
+
         if "account code" in header_clean and "account name" in header_clean:
             code_idx = header_clean.index("account code")
             name_idx = header_clean.index("account name")
             type_idx = header_clean.index("type") if "type" in header_clean else 2
-            parent_idx = header_clean.index("parent account") if "parent account" in header_clean else (header_clean.index("parent_id") if "parent_id" in header_clean else 3)
         elif "name" in header_clean and "code" in header_clean:
             name_idx = header_clean.index("name")
             code_idx = header_clean.index("code")
             type_idx = header_clean.index("type") if "type" in header_clean else 2
-            parent_idx = header_clean.index("parent_id") if "parent_id" in header_clean else (header_clean.index("parentid") if "parentid" in header_clean else 3)
         else:
             raise HTTPException(
                 status_code=400,
@@ -591,16 +604,10 @@ async def import_accounts(
             )
 
         rows_data = []
-        codes_to_check = set()
         for i, parts in enumerate(reader, start=2):
             if not parts or not any(p.strip() for p in parts):
                 continue
             rows_data.append((i, parts))
-            req_len = max(name_idx, code_idx, type_idx) + 1
-            if len(parts) >= req_len:
-                code_val = parts[code_idx].strip()
-                if code_val:
-                    codes_to_check.add(code_val)
 
         if not rows_data:
             return {
@@ -609,15 +616,32 @@ async def import_accounts(
                 "message": "Import failed due to errors"
             }
 
-        existing_codes = set()
-        if codes_to_check:
-            existing_accounts = await db.scalars(
-                select(Account.code).where(
-                    Account.code.in_(codes_to_check),
-                    Account.company_id == current_user.company_id
-                )
+        company_accounts = (
+            await db.scalars(
+                select(Account).where(Account.company_id == current_user.company_id)
             )
-            existing_codes = set(existing_accounts.all())
+        ).all()
+        existing_codes = {acc.code for acc in company_accounts}
+        existing_parent_ids = {acc.id for acc in company_accounts}
+        existing_parent_names: dict[str, int] = {}
+        for acc in company_accounts:
+            clean_acc_name = (
+                acc.name.replace(" [Inactive]", "")
+                if acc.name and acc.name.endswith(" [Inactive]")
+                else (acc.name or "")
+            ).strip().lower()
+            if clean_acc_name and clean_acc_name not in existing_parent_names:
+                existing_parent_names[clean_acc_name] = acc.id
+
+        _null_parent_placeholders = {
+            "null",
+            "none",
+            "nil",
+            "n/a",
+            "na",
+            "undefined",
+            "-",
+        }
 
         seen_file_codes = set()
         accounts_to_create = []
@@ -631,13 +655,23 @@ async def import_accounts(
             name = parts[name_idx].strip()
             code = parts[code_idx].strip()
             type_str = parts[type_idx].strip()
-            parent_id_str = parts[parent_idx].strip() if len(parts) > parent_idx and parts[parent_idx].strip() else None
+            parent_id_str = (
+                parts[parent_idx].strip()
+                if parent_idx is not None and len(parts) > parent_idx and parts[parent_idx].strip()
+                else None
+            )
 
             if not name:
                 errors.append(f"Line {i}: Account name cannot be empty")
                 continue
+            if len(name) > 100:
+                errors.append(f"Line {i}: Account name cannot exceed 100 characters")
+                continue
             if not code:
                 errors.append(f"Line {i}: Account code cannot be empty")
+                continue
+            if len(code) > 20:
+                errors.append(f"Line {i}: Account code cannot exceed 20 characters")
                 continue
 
             type_clean = type_str.lower()
@@ -662,12 +696,22 @@ async def import_accounts(
             seen_file_codes.add(code)
 
             parent_id = None
-            if parent_id_str:
+            if parent_id_str and parent_id_str.lower() not in _null_parent_placeholders:
                 try:
-                    parent_id = int(parent_id_str)
+                    parsed_parent_id = int(parent_id_str)
                 except ValueError:
-                    errors.append(f"Line {i}: Invalid parent ID '{parent_id_str}'")
-                    continue
+                    matched_id = existing_parent_names.get(parent_id_str.lower())
+                    if matched_id is None:
+                        errors.append(f"Line {i}: Invalid parent ID '{parent_id_str}'")
+                        continue
+                    parent_id = matched_id
+                else:
+                    if parsed_parent_id <= 0 or parsed_parent_id not in existing_parent_ids:
+                        errors.append(
+                            f"Line {i}: Parent account ID '{parent_id_str}' not found in company"
+                        )
+                        continue
+                    parent_id = parsed_parent_id
 
             acc = Account(
                 name=name,
@@ -880,7 +924,19 @@ async def get_account_ledger(
         
     return ledger
 
-@router.post("/receipts")
+async def _get_scoped_project_or_404(
+    db: AsyncSession,
+    project_id: int,
+    company_id: Optional[int],
+) -> Project:
+    """Return Project if it exists and belongs to the caller's company scope."""
+    project = await db.get(Project, project_id)
+    if not project or (company_id is not None and project.company_id != company_id):
+        raise NotFoundError("Project not found")
+    return project
+
+
+@router.post("/receipts", response_model=ReceiptCreateOut)
 async def create_receipt(
     payload: ReceiptCreate,
     current_user: User = Depends(require_roles(ACCOUNTANT_WRITE_ROLES)),
@@ -889,60 +945,151 @@ async def create_receipt(
     if payload.amount <= 0:
         raise ValidationError("Invalid amount")
 
+    company_id = _resolve_tenant_company_id(current_user)
+    project = await _get_scoped_project_or_404(db, payload.project_id, company_id)
+
+    mode_val = payload.mode.value if hasattr(payload.mode, "value") else str(payload.mode)
+
     txn = Transaction(
         project_id=payload.project_id,
         invoice_id=None,
         type="receipt",
         amount=payload.amount,
-        mode=payload.mode,
+        mode=mode_val,
         reference=payload.reference,
         created_by=current_user.id,
     )
 
     db.add(txn)
     await db.commit()
+    await db.refresh(txn)
 
-    return {
-        "message": "Receipt recorded",
-        "amount": float(payload.amount),
-    }
+    return ReceiptCreateOut(
+        message="Receipt recorded",
+        id=txn.id,
+        project_id=txn.project_id,
+        project_name=project.project_name,
+        type=txn.type,
+        amount=float(txn.amount),
+        mode=txn.mode,
+        reference=txn.reference,
+        created_by=txn.created_by,
+        created_at=txn.created_at,
+    )
 
 
-@router.get("/receipts")
+def _to_receipt_out(txn: Transaction, project_name: Optional[str]) -> ReceiptOut:
+    """Serialize Transaction receipt row with its owning project_name."""
+    return ReceiptOut(
+        id=txn.id,
+        project_id=txn.project_id,
+        project_name=project_name,
+        invoice_id=txn.invoice_id,
+        vendor_bill_id=txn.vendor_bill_id,
+        journal_entry_id=txn.journal_entry_id,
+        type=txn.type,
+        amount=float(txn.amount),
+        mode=txn.mode.value if hasattr(txn.mode, "value") else str(txn.mode),
+        reference=txn.reference,
+        linked_to=txn.linked_to,
+        created_by=txn.created_by,
+        created_at=txn.created_at,
+        updated_at=txn.updated_at,
+    )
+
+
+async def _get_scoped_receipt_or_404(
+    db: AsyncSession,
+    receipt_id: int,
+    company_id: Optional[int],
+) -> tuple[Transaction, Optional[str]]:
+    """Fetch a receipt transaction enforced within the caller's company scope."""
+    stmt = (
+        select(Transaction, Project.project_name)
+        .join(Project, Project.id == Transaction.project_id)
+        .where(
+            Transaction.id == receipt_id,
+            Transaction.type == "receipt",
+        )
+    )
+    if company_id is not None:
+        stmt = stmt.where(Project.company_id == company_id)
+
+    row = (await db.execute(stmt)).first()
+    if not row:
+        raise NotFoundError("Receipt not found")
+    return row[0], row[1]
+
+
+@router.get("/receipts", response_model=List[ReceiptOut])
 async def list_receipts(
+    project_id: Optional[int] = Query(None, gt=0),
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session),
 ):
-    rows = (
-        (await db.execute(select(Transaction).where(Transaction.type == "receipt")))
-        .scalars()
-        .all()
+    company_id = _resolve_tenant_company_id(current_user)
+    if project_id is not None:
+        await _get_scoped_project_or_404(db, project_id, company_id)
+
+    stmt = (
+        select(Transaction, Project.project_name)
+        .join(Project, Project.id == Transaction.project_id)
+        .where(Transaction.type == "receipt")
     )
+    if company_id is not None:
+        stmt = stmt.where(Project.company_id == company_id)
+    if project_id is not None:
+        stmt = stmt.where(Transaction.project_id == project_id)
 
-    return rows
+    stmt = stmt.order_by(Transaction.id.desc())
+    rows = (await db.execute(stmt)).all()
+    return [_to_receipt_out(txn, project_name) for txn, project_name in rows]
 
 
-@router.get("/receipts/summary")
+@router.get("/receipts/summary", response_model=ReceiptSummaryOut)
 async def receipt_summary(
+    project_id: Optional[int] = Query(None, gt=0),
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session),
 ):
-    total = await db.scalar(
-        select(func.sum(Transaction.amount)).where(Transaction.type == "receipt")
+    company_id = _resolve_tenant_company_id(current_user)
+    if project_id is not None:
+        await _get_scoped_project_or_404(db, project_id, company_id)
+
+    stmt = (
+        select(
+            func.count(Transaction.id),
+            func.sum(Transaction.amount),
+        )
+        .select_from(Transaction)
+        .join(Project, Project.id == Transaction.project_id)
+        .where(Transaction.type == "receipt")
+    )
+    if company_id is not None:
+        stmt = stmt.where(Project.company_id == company_id)
+    if project_id is not None:
+        stmt = stmt.where(Transaction.project_id == project_id)
+
+    row = (await db.execute(stmt)).first()
+    total_count = int(row[0] or 0) if row else 0
+    total_amount = float(row[1] or 0) if row else 0.0
+    return ReceiptSummaryOut(
+        total_receipts=total_amount,
+        total_count=total_count,
+        total_amount=total_amount,
     )
 
-    return {"total_receipts": float(total or 0)}
 
-@router.get("/receipts/{id}")
+@router.get("/receipts/{id}", response_model=ReceiptOut)
 async def get_receipt(
     id: int,
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session),
 ):
-    txn = await db.get(Transaction, id)
-    if not txn or txn.type != "receipt":
-        raise NotFoundError("Receipt not found")
-    return txn
+    company_id = _resolve_tenant_company_id(current_user)
+    txn, project_name = await _get_scoped_receipt_or_404(db, id, company_id)
+    return _to_receipt_out(txn, project_name)
+
 
 @router.post("/receipts/{id}/reverse")
 async def reverse_receipt(
@@ -950,9 +1097,8 @@ async def reverse_receipt(
     current_user: User = Depends(require_roles(ACCOUNTANT_WRITE_ROLES)),
     db: AsyncSession = Depends(get_db_session),
 ):
-    txn = await db.get(Transaction, id)
-    if not txn or txn.type != "receipt":
-        raise NotFoundError("Receipt not found")
+    company_id = _resolve_tenant_company_id(current_user)
+    txn, _ = await _get_scoped_receipt_or_404(db, id, company_id)
 
     if txn.reference and txn.reference.startswith("REV-"):
         raise ValidationError("Cannot reverse a reversal transaction")
@@ -1433,33 +1579,53 @@ async def create_bank_account(
     out.balance = 0.0
     return out
 
+async def _fetch_bank_accounts_with_balances(
+    db: AsyncSession,
+    company_id: Optional[int],
+):
+    """Fetch bank accounts scoped by company with posted-only debit/credit totals."""
+    query = (
+        select(
+            BankAccount,
+            Account.name.label("ledger_name"),
+            func.sum(
+                case((JournalEntry.id.isnot(None), JournalLine.debit), else_=0)
+            ).label("total_debit"),
+            func.sum(
+                case((JournalEntry.id.isnot(None), JournalLine.credit), else_=0)
+            ).label("total_credit"),
+        )
+        .join(Account, Account.id == BankAccount.account_id)
+        .outerjoin(JournalLine, JournalLine.account_id == BankAccount.account_id)
+        .outerjoin(
+            JournalEntry,
+            (JournalEntry.id == JournalLine.entry_id)
+            & (JournalEntry.status == "Posted"),
+        )
+        .group_by(BankAccount.id, Account.id)
+    )
+    if company_id is not None:
+        query = query.where(Account.company_id == company_id)
+    return (await db.execute(query)).all()
+
+
 @router.get("/bank-accounts", response_model=list[BankAccountOut])
 async def list_bank_accounts(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
 ):
-    query = (
-        select(
-            BankAccount, 
-            Account.name.label("ledger_name"),
-            func.sum(JournalLine.debit).label("total_debit"),
-            func.sum(JournalLine.credit).label("total_credit")
-        )
-        .join(Account, Account.id == BankAccount.account_id)
-        .outerjoin(JournalLine, JournalLine.account_id == BankAccount.account_id)
-        .group_by(BankAccount.id, Account.id)
-    )
-    results = await db.execute(query)
-    
+    company_id = _resolve_tenant_company_id(current_user)
+    results = await _fetch_bank_accounts_with_balances(db, company_id)
+
     out_list = []
     for bank_acc, ledger_name, debit, credit in results:
         balance = float((debit or 0) - (credit or 0))
-        
+
         out = BankAccountOut.from_orm(bank_acc)
         out.ledger_name = ledger_name
         out.balance = balance
         out_list.append(out)
-        
+
     return out_list
 
 @router.get("/bank-accounts/export")
@@ -1469,23 +1635,13 @@ async def export_bank_accounts(
 ):
     import io, csv
     from fastapi.responses import StreamingResponse
-    query = (
-        select(
-            BankAccount, 
-            Account.name.label("ledger_name"),
-            func.sum(JournalLine.debit).label("total_debit"),
-            func.sum(JournalLine.credit).label("total_credit")
-        )
-        .join(Account, Account.id == BankAccount.account_id)
-        .outerjoin(JournalLine, JournalLine.account_id == BankAccount.account_id)
-        .group_by(BankAccount.id, Account.id)
-    )
-    results = await db.execute(query)
-    
+    company_id = _resolve_tenant_company_id(current_user)
+    results = await _fetch_bank_accounts_with_balances(db, company_id)
+
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(["Account Name", "Bank Name", "Account Number", "Current Balance", "Status", "Created Date"])
-    
+
     for bank_acc, ledger_name, debit, credit in results:
         balance = float((debit or 0) - (credit or 0))
         writer.writerow([
@@ -1496,7 +1652,7 @@ async def export_bank_accounts(
             "Active" if bank_acc.is_active else "Inactive",
             bank_acc.created_at.strftime("%Y-%m-%d %H:%M:%S") if bank_acc.created_at else ""
         ])
-        
+
     buffer.seek(0)
     return StreamingResponse(
         iter([buffer.getvalue()]),
@@ -1736,7 +1892,11 @@ async def export_cash_book(
     )
 
 @router.post("/cash-book/import")
-async def import_cash_book(file: UploadFile = File(...)):
+async def import_cash_book(
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_roles(ACCOUNTANT_WRITE_ROLES)),
+):
+    _resolve_tenant_company_id(current_user)
     if not file.filename.lower().endswith(".csv"):
         raise HTTPException(status_code=400, detail="Only CSV files allowed")
     
@@ -1912,8 +2072,11 @@ async def get_petty_cash_ledger(
         
     return ledger
 
-async def _build_consolidated_bank_ledger(db: AsyncSession) -> list[dict]:
-    # Gets consolidated ledger across ALL bank accounts
+async def _build_consolidated_bank_ledger(
+    db: AsyncSession,
+    company_id: Optional[int] = None,
+) -> list[dict]:
+    # Gets consolidated ledger across company's bank accounts
     query = (
         select(JournalLine, JournalEntry)
         .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
@@ -1922,12 +2085,14 @@ async def _build_consolidated_bank_ledger(db: AsyncSession) -> list[dict]:
         .where(JournalEntry.status == "Posted")
         .order_by(JournalEntry.created_at.asc())
     )
-    
+    if company_id is not None:
+        query = query.where(Account.company_id == company_id)
+
     results = await db.execute(query)
-    
+
     ledger = []
     running_balance = 0.0
-    
+
     for line, entry in results:
         running_balance += float(line.debit - line.credit)
         ledger.append({
@@ -1938,7 +2103,7 @@ async def _build_consolidated_bank_ledger(db: AsyncSession) -> list[dict]:
             "deposit": float(line.debit),
             "balance": running_balance
         })
-        
+
     return ledger
 
 @router.get("/bank-book/ledger")
@@ -1946,7 +2111,8 @@ async def get_bank_book_ledger(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
 ):
-    return await _build_consolidated_bank_ledger(db)
+    company_id = _resolve_tenant_company_id(current_user)
+    return await _build_consolidated_bank_ledger(db, company_id=company_id)
 
 @router.get("/bank-book/export")
 async def export_bank_book(
@@ -1955,7 +2121,8 @@ async def export_bank_book(
 ):
     import io, csv
     from fastapi.responses import StreamingResponse
-    ledger = await _build_consolidated_bank_ledger(db)
+    company_id = _resolve_tenant_company_id(current_user)
+    ledger = await _build_consolidated_bank_ledger(db, company_id=company_id)
     
     buffer = io.StringIO()
     writer = csv.writer(buffer)
@@ -1979,7 +2146,11 @@ async def export_bank_book(
     )
 
 @router.post("/bank-book/import")
-async def import_bank_book(file: UploadFile = File(...)):
+async def import_bank_book(
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_roles(ACCOUNTANT_WRITE_ROLES)),
+):
+    _resolve_tenant_company_id(current_user)
     if not file.filename.lower().endswith(".csv"):
         raise HTTPException(status_code=400, detail="Only CSV files allowed")
     
@@ -2011,19 +2182,36 @@ async def create_journal_entry(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_roles(ACCOUNTANT_WRITE_ROLES)),
 ):
+    company_id = _resolve_tenant_company_id(current_user)
+    if not payload.lines:
+        raise ValidationError("At least one journal line is required")
+
+    for line in payload.lines:
+        if line.debit < 0 or line.credit < 0:
+            raise ValidationError("Debit and credit amounts cannot be negative")
+        if line.debit == 0 and line.credit == 0:
+            raise ValidationError("Line cannot have both debit and credit = 0")
+
     total_debit = sum(line.debit for line in payload.lines)
     total_credit = sum(line.credit for line in payload.lines)
 
     if total_debit != total_credit:
         raise ValidationError("Debit and Credit must be equal")
 
+    account_ids = {line.account_id for line in payload.lines}
+    acc_stmt = select(Account.id).where(Account.id.in_(account_ids))
+    if company_id is not None:
+        acc_stmt = acc_stmt.where(Account.company_id == company_id)
+    valid_acc_ids = set((await db.scalars(acc_stmt)).all())
+    missing_ids = sorted(account_ids - valid_acc_ids)
+    if missing_ids:
+        raise NotFoundError(f"Account(s) not found: {', '.join(map(str, missing_ids))}")
+
     entry = JournalEntry(description=payload.description, created_by=current_user.id)
     db.add(entry)
     await db.flush()
 
     for line in payload.lines:
-        if line.debit == 0 and line.credit == 0:
-            raise ValidationError("Line cannot have both debit and credit = 0")
         db.add(
             JournalLine(
                 entry_id=entry.id,
@@ -2038,7 +2226,7 @@ async def create_journal_entry(
     return {"message": "Journal entry created"}
 
 
-from typing import Optional
+from typing import List, Optional
 from sqlalchemy import func
 from app.schemas.journal import JournalEntryExtendedOut
 
@@ -2049,7 +2237,9 @@ async def list_journal(
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
 ):
     from app.models.approval import Approval
-    
+
+    company_id = _resolve_tenant_company_id(current_user)
+
     query = (
         select(
             JournalEntry,
@@ -2061,7 +2251,15 @@ async def list_journal(
         .group_by(JournalEntry.id, Approval.id)
         .order_by(JournalEntry.created_at.desc())
     )
-    
+
+    if company_id is not None:
+        company_je_ids = (
+            select(JournalLine.entry_id)
+            .join(Account, Account.id == JournalLine.account_id)
+            .where(Account.company_id == company_id)
+        )
+        query = query.where(JournalEntry.id.in_(company_je_ids))
+
     if status:
         query = query.where(JournalEntry.status == status)
         
@@ -2180,8 +2378,11 @@ async def bank_summary(
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
 ):
     from app.utils.accounting import get_primary_cash_account
+
+    company_id = _resolve_tenant_company_id(current_user)
+    cash_acc = None
     try:
-        cash_acc = await get_primary_cash_account(db, company_id=current_user.company_id)
+        cash_acc = await get_primary_cash_account(db, company_id=company_id)
         cash_balance_query = await db.scalar(
             select(func.sum(JournalLine.debit - JournalLine.credit))
             .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
@@ -2190,36 +2391,47 @@ async def bank_summary(
         )
         cash_balance = float(cash_balance_query or 0.0)
     except ValueError:
+        cash_acc = None
         cash_balance = 0.0
 
-    bank_balance_query = await db.scalar(
+    bank_balance_stmt = (
         select(func.sum(JournalLine.debit - JournalLine.credit))
         .join(Account, JournalLine.account_id == Account.id)
         .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
         .where(Account.name.ilike("%bank%"))
         .where(JournalEntry.status == "Posted")
     )
-    bank_balance = float(bank_balance_query or 0.0)
+    if company_id is not None:
+        bank_balance_stmt = bank_balance_stmt.where(Account.company_id == company_id)
+    bank_balance = float((await db.scalar(bank_balance_stmt)) or 0.0)
 
-    today_deposit_query = await db.scalar(
-        select(func.sum(JournalLine.credit))
-        .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
-        .join(Account, JournalLine.account_id == Account.id)
-        .where(JournalEntry.status == "Posted")
-        .where(JournalEntry.entry_date == date.today())
-        .where(Account.name.ilike("%bank%") | (Account.id == cash_acc.id if 'cash_acc' in locals() else False))
-    )
-    today_deposit = float(today_deposit_query or 0.0)
+    cash_or_bank_cond = Account.name.ilike("%bank%")
+    if cash_acc is not None:
+        cash_or_bank_cond = cash_or_bank_cond | (Account.id == cash_acc.id)
 
-    today_withdrawal_query = await db.scalar(
+    # For Asset (Cash/Bank) accounts: Debit increases balance (Deposit), Credit decreases balance (Withdrawal)
+    today_deposit_stmt = (
         select(func.sum(JournalLine.debit))
         .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
         .join(Account, JournalLine.account_id == Account.id)
         .where(JournalEntry.status == "Posted")
         .where(JournalEntry.entry_date == date.today())
-        .where(Account.name.ilike("%bank%") | (Account.id == cash_acc.id if 'cash_acc' in locals() else False))
+        .where(cash_or_bank_cond)
     )
-    today_withdrawal = float(today_withdrawal_query or 0.0)
+    today_withdrawal_stmt = (
+        select(func.sum(JournalLine.credit))
+        .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
+        .join(Account, JournalLine.account_id == Account.id)
+        .where(JournalEntry.status == "Posted")
+        .where(JournalEntry.entry_date == date.today())
+        .where(cash_or_bank_cond)
+    )
+    if company_id is not None:
+        today_deposit_stmt = today_deposit_stmt.where(Account.company_id == company_id)
+        today_withdrawal_stmt = today_withdrawal_stmt.where(Account.company_id == company_id)
+
+    today_deposit = float((await db.scalar(today_deposit_stmt)) or 0.0)
+    today_withdrawal = float((await db.scalar(today_withdrawal_stmt)) or 0.0)
 
     return {
         "total_bank_balance": bank_balance,
@@ -2351,16 +2563,28 @@ async def depreciate_asset(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_roles(ACCOUNTANT_WRITE_ROLES)),
 ):
+    company_id = _resolve_tenant_company_id(current_user)
     asset = await db.get(FixedAsset, id)
 
     if not asset:
         raise NotFoundError("Asset not found")
 
-    rate = asset.depreciation_rate or 0
+    if asset.project_id is not None and company_id is not None:
+        proj = await db.get(Project, asset.project_id)
+        if not proj or proj.company_id != company_id:
+            raise NotFoundError("Asset not found")
 
-    depreciation = asset.current_value * (rate / 100)
+    current_val = Decimal(str(asset.current_value or 0))
+    if current_val <= Decimal("0"):
+        raise ValidationError("Asset is already fully depreciated.")
 
-    asset.current_value -= depreciation
+    rate = Decimal(str(asset.depreciation_rate or 0))
+    if rate < Decimal("0"):
+        raise ValidationError("Depreciation rate cannot be negative.")
+
+    raw_depreciation = current_val * (rate / Decimal("100"))
+    depreciation = min(current_val, raw_depreciation).quantize(Decimal("0.01"))
+    asset.current_value = max(Decimal("0.00"), current_val - depreciation)
 
     await db.commit()
 
@@ -2376,7 +2600,8 @@ async def trial_balance(
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
 ):
-    result = await db.execute(
+    company_id = _resolve_tenant_company_id(current_user)
+    stmt = (
         select(
             Account.id,
             Account.name,
@@ -2386,9 +2611,12 @@ async def trial_balance(
         )
         .join(JournalLine, JournalLine.account_id == Account.id)
         .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
-        .where(JournalEntry.status == "Posted", Account.company_id == current_user.company_id)
+        .where(JournalEntry.status == "Posted")
         .group_by(Account.id)
     )
+    if company_id is not None:
+        stmt = stmt.where(Account.company_id == company_id)
+    result = await db.execute(stmt)
 
     rows = result.all()
 
@@ -2426,6 +2654,7 @@ async def balance_sheet(
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
     as_of: date | None = None,
 ):
+    company_id = _resolve_tenant_company_id(current_user)
 
     query = (
         select(
@@ -2436,12 +2665,14 @@ async def balance_sheet(
         )
         .join(JournalLine, JournalLine.account_id == Account.id)
         .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
-        .where(JournalEntry.status == "Posted", Account.company_id == current_user.company_id)
+        .where(JournalEntry.status == "Posted")
     )
+    if company_id is not None:
+        query = query.where(Account.company_id == company_id)
     if as_of:
         query = query.where(func.date(JournalEntry.entry_date) <= as_of)
     query = query.group_by(Account.id)
-    
+
     result = await db.execute(query)
 
     rows = result.all()
@@ -2471,33 +2702,38 @@ async def balance_sheet(
             equity.append(item)
             total_equity += balance
 
-
-    income = await db.scalar(
+    income_q = (
         select(func.sum(JournalLine.credit - JournalLine.debit))
         .join(Account, Account.id == JournalLine.account_id)
         .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
-        .where(Account.type == AccountType.INCOME.value, Account.company_id == current_user.company_id)
+        .where(Account.type == AccountType.INCOME.value)
         .where(JournalEntry.status == "Posted")
     )
-
-    expense = await db.scalar(
+    expense_q = (
         select(func.sum(JournalLine.debit - JournalLine.credit))
         .join(Account, Account.id == JournalLine.account_id)
         .join(JournalEntry, JournalEntry.id == JournalLine.entry_id)
-        .where(Account.type == AccountType.EXPENSE.value, Account.company_id == current_user.company_id)
+        .where(Account.type == AccountType.EXPENSE.value)
         .where(JournalEntry.status == "Posted")
     )
+    if company_id is not None:
+        income_q = income_q.where(Account.company_id == company_id)
+        expense_q = expense_q.where(Account.company_id == company_id)
+    if as_of:
+        income_q = income_q.where(func.date(JournalEntry.entry_date) <= as_of)
+        expense_q = expense_q.where(func.date(JournalEntry.entry_date) <= as_of)
+
+    income = await db.scalar(income_q)
+    expense = await db.scalar(expense_q)
 
     income = float(income or 0)
     expense = float(expense or 0)
 
     profit = income - expense
 
-
     total_equity += profit
 
     equity.append({"account_name": "Retained Earnings", "balance": profit})
-
 
     return {
         "assets": {"items": assets, "total": total_assets},
@@ -2601,6 +2837,25 @@ async def download_offer_pdf(
 
 # ===================== BANK RECONCILIATION =====================
 
+async def _get_scoped_bank_account_or_404(
+    db: AsyncSession,
+    bank_account_id: int,
+    company_id: Optional[int],
+) -> BankAccount:
+    """Fetch a BankAccount scoped to company_id via its linked ledger Account."""
+    stmt = (
+        select(BankAccount)
+        .join(Account, Account.id == BankAccount.account_id)
+        .where(BankAccount.id == bank_account_id)
+    )
+    if company_id is not None:
+        stmt = stmt.where(Account.company_id == company_id)
+    bank_acc = await db.scalar(stmt)
+    if not bank_acc:
+        raise HTTPException(status_code=404, detail="Bank account not found")
+    return bank_acc
+
+
 @router.post("/bank/reconciliation/import")
 async def import_bank_transactions(
     bank_account_id: int,
@@ -2611,10 +2866,9 @@ async def import_bank_transactions(
     import csv
     import codecs
     from fastapi import HTTPException
-    
-    bank_acc = await db.get(BankAccount, bank_account_id)
-    if not bank_acc:
-        raise HTTPException(status_code=404, detail="Bank account not found")
+
+    company_id = _resolve_tenant_company_id(current_user)
+    bank_acc = await _get_scoped_bank_account_or_404(db, bank_account_id, company_id)
 
     ledger_account_id = bank_acc.account_id
 
@@ -2694,10 +2948,9 @@ async def auto_run_bank_reconciliation(
 ):
     from fastapi import HTTPException
     from sqlalchemy.orm import aliased, selectinload
-    
-    bank_acc = await db.get(BankAccount, bank_account_id)
-    if not bank_acc:
-        raise HTTPException(status_code=404, detail="Bank account not found")
+
+    company_id = _resolve_tenant_company_id(current_user)
+    bank_acc = await _get_scoped_bank_account_or_404(db, bank_account_id, company_id)
 
     ledger_account_id = bank_acc.account_id
 
@@ -2776,6 +3029,17 @@ async def create_bank_transaction(
     current_user: User = Depends(require_roles(ACCOUNTANT_WRITE_ROLES)),
     db: AsyncSession = Depends(get_db_session)
 ):
+    company_id = _resolve_tenant_company_id(current_user)
+    if payload.amount <= 0:
+        raise ValidationError("Amount must be greater than 0")
+
+    acc_stmt = select(Account).where(Account.id == payload.bank_account_id)
+    if company_id is not None:
+        acc_stmt = acc_stmt.where(Account.company_id == company_id)
+    acc = await db.scalar(acc_stmt)
+    if not acc:
+        raise NotFoundError("Bank ledger account not found")
+
     bt = BankTransaction(**payload.model_dump())
     db.add(bt)
     await db.commit()
@@ -2787,9 +3051,13 @@ async def get_pending_reconciliations(
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session)
 ):
-    result = await db.scalars(
-        select(BankTransaction).where(BankTransaction.is_reconciled == 0)
-    )
+    company_id = _resolve_tenant_company_id(current_user)
+    stmt = select(BankTransaction).where(BankTransaction.is_reconciled == 0)
+    if company_id is not None:
+        stmt = stmt.join(Account, Account.id == BankTransaction.bank_account_id).where(
+            Account.company_id == company_id
+        )
+    result = await db.scalars(stmt)
     return result.all()
 
 @router.post("/bank/reconciliation/{transaction_id}/match/{journal_id}")
@@ -2800,8 +3068,14 @@ async def match_bank_transaction(
     db: AsyncSession = Depends(get_db_session)
 ):
     from fastapi import HTTPException
-    
-    bt = await db.get(BankTransaction, transaction_id)
+
+    company_id = _resolve_tenant_company_id(current_user)
+    bt_stmt = select(BankTransaction).where(BankTransaction.id == transaction_id)
+    if company_id is not None:
+        bt_stmt = bt_stmt.join(Account, Account.id == BankTransaction.bank_account_id).where(
+            Account.company_id == company_id
+        )
+    bt = await db.scalar(bt_stmt)
     je = await db.get(JournalEntry, journal_id)
     if not bt or not je:
         raise HTTPException(status_code=404, detail="Transaction or Journal Entry not found")
@@ -2830,12 +3104,18 @@ async def get_reconciliation_history(
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session)
 ):
-    result = await db.scalars(
+    company_id = _resolve_tenant_company_id(current_user)
+    stmt = (
         select(BankTransaction)
         .where(BankTransaction.is_reconciled == 1)
         .order_by(BankTransaction.updated_at.desc())
         .limit(1000)
     )
+    if company_id is not None:
+        stmt = stmt.join(Account, Account.id == BankTransaction.bank_account_id).where(
+            Account.company_id == company_id
+        )
+    result = await db.scalars(stmt)
     return result.all()
 
 @router.get("/bank/reconciliation/export")
@@ -2844,12 +3124,18 @@ async def export_reconciliation_csv(
     db: AsyncSession = Depends(get_db_session)
 ):
     import io, csv
-    
-    result = await db.scalars(
+
+    company_id = _resolve_tenant_company_id(current_user)
+    stmt = (
         select(BankTransaction)
         .where(BankTransaction.is_reconciled == 1)
         .order_by(BankTransaction.updated_at.desc())
     )
+    if company_id is not None:
+        stmt = stmt.join(Account, Account.id == BankTransaction.bank_account_id).where(
+            Account.company_id == company_id
+        )
+    result = await db.scalars(stmt)
     transactions = result.all()
 
     buffer = io.StringIO()
@@ -2882,13 +3168,12 @@ async def get_reconciliation_dashboard(
     db: AsyncSession = Depends(get_db_session)
 ):
     from fastapi import HTTPException
-    
+
     if not bank_account_id:
         raise HTTPException(status_code=400, detail="bank_account_id is required.")
-        
-    bank = await db.get(BankAccount, bank_account_id)
-    if not bank:
-        raise HTTPException(status_code=404, detail="Bank account not found")
+
+    company_id = _resolve_tenant_company_id(current_user)
+    bank = await _get_scoped_bank_account_or_404(db, bank_account_id, company_id)
         
     ledger_account_id = bank.account_id
 
@@ -2962,25 +3247,39 @@ async def list_fund_transfers(
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session)
 ):
+    company_id = _resolve_tenant_company_id(current_user)
     stmt = select(FundTransfer)
+    if company_id is not None:
+        stmt = stmt.join(Account, Account.id == FundTransfer.from_account_id).where(
+            Account.company_id == company_id
+        )
+
     if transfer_type:
         from app.models.settings import CompanySettings
-        settings = await db.scalar(select(CompanySettings))
+        settings_stmt = select(CompanySettings)
+        if company_id is not None:
+            settings_stmt = settings_stmt.where(CompanySettings.company_id == company_id)
+        settings = await db.scalar(settings_stmt)
         cash_ids = []
         if settings:
             if settings.primary_cash_account_id:
                 cash_ids.append(settings.primary_cash_account_id)
             if settings.petty_cash_account_id:
                 cash_ids.append(settings.petty_cash_account_id)
-                
-        bank_ids = list(await db.scalars(select(BankAccount.account_id)))
-        
+
+        bank_stmt = select(BankAccount.account_id).join(
+            Account, Account.id == BankAccount.account_id
+        )
+        if company_id is not None:
+            bank_stmt = bank_stmt.where(Account.company_id == company_id)
+        bank_ids = list(await db.scalars(bank_stmt))
+
         # Fallback if lists are empty (e.g., system not fully configured)
         if not cash_ids:
             cash_ids = [-1]
         if not bank_ids:
             bank_ids = [-1]
-            
+
         if transfer_type == "deposit":
             stmt = stmt.where(
                 FundTransfer.from_account_id.in_(cash_ids),
@@ -2996,8 +3295,7 @@ async def list_fund_transfers(
                 FundTransfer.from_account_id.in_(bank_ids),
                 FundTransfer.to_account_id.in_(bank_ids)
             )
-            
-    # Preserve existing logic perfectly if no filter is supplied.
+
     result = await db.scalars(stmt)
     return result.all()
 
@@ -3008,7 +3306,13 @@ async def get_fund_transfer(
     current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session)
 ):
-    ft = await db.get(FundTransfer, id)
+    company_id = _resolve_tenant_company_id(current_user)
+    stmt = select(FundTransfer).where(FundTransfer.id == id)
+    if company_id is not None:
+        stmt = stmt.join(Account, Account.id == FundTransfer.from_account_id).where(
+            Account.company_id == company_id
+        )
+    ft = await db.scalar(stmt)
     if not ft:
         raise NotFoundError("Fund transfer not found")
     return ft

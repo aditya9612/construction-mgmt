@@ -1,4 +1,4 @@
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -19,6 +19,7 @@ from app.schemas.final_measurement import (
     FinalMeasurementCreate,
     FinalMeasurementUpdate,
     FinalMeasurementOut,
+    MAX_DECIMAL_18_2,
     MeasurementDeleteOut,
 )
 from app.utils.helpers import NotFoundError, ValidationError
@@ -59,6 +60,14 @@ async def _get_scoped_measurement(
         raise NotFoundError("Measurement not found")
 
     return obj
+
+
+def _validate_retention_against_subtotal(retention: Decimal, subtotal: Decimal) -> None:
+    """Reject retention amounts that exceed the computed measurement subtotal."""
+    if retention > subtotal:
+        raise ValidationError(
+            f"Retention Amount ({retention:,.2f}) cannot exceed total subtotal amount ({subtotal:,.2f})"
+        )
 
 
 @router.post("", response_model=FinalMeasurementOut)
@@ -129,16 +138,19 @@ async def create_measurement(
 
         # Ensure measured_qty is safe to evaluate
         if hasattr(payload, "measured_qty") and payload.measured_qty:
-            if existing_qty + payload.measured_qty > float(boq_item.quantity):
+            if Decimal(str(existing_qty)) + measured_qty > Decimal(str(boq_item.quantity)):
                 raise ValidationError(
                     f"Measurement exceeds BOQ quantity. Available: {float(boq_item.quantity) - existing_qty}"
                 )
 
-    total_area = payload.final_area + payload.extra_area
+    total_area = (final_area + extra_area).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     total_amount = (
-        payload.final_area * payload.approved_rate
-        + payload.extra_area * payload.extra_rate
-    )
+        final_area * approved_rate
+        + extra_area * extra_rate
+    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if total_area > MAX_DECIMAL_18_2 or total_amount > MAX_DECIMAL_18_2:
+        raise ValidationError("Value exceeds the maximum allowed limit.")
+    _validate_retention_against_subtotal(retention_amount, total_amount)
 
     create_data = payload.model_dump()
     create_data.pop("status", None)
@@ -301,6 +313,17 @@ async def update_measurement(
     ):
         raise ValidationError("Measurement and certification values cannot be negative")
 
+    effective_total_area = (effective_final_area + effective_extra_area).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    effective_total_amount = (
+        effective_final_area * effective_approved_rate
+        + effective_extra_area * effective_extra_rate
+    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if effective_total_area > MAX_DECIMAL_18_2 or effective_total_amount > MAX_DECIMAL_18_2:
+        raise ValidationError("Value exceeds the maximum allowed limit.")
+    _validate_retention_against_subtotal(effective_retention, effective_total_amount)
+
     data = payload.model_dump(exclude_unset=True)
     data.pop("status", None)
 
@@ -323,8 +346,10 @@ async def update_measurement(
     approved_rate = Decimal(str(obj.approved_rate or 0))
     extra_rate = Decimal(str(obj.extra_rate or 0))
 
-    obj.total_area = final_area + extra_area
-    obj.total_amount = (final_area * approved_rate) + (extra_area * extra_rate)
+    obj.total_area = (final_area + extra_area).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    obj.total_amount = ((final_area * approved_rate) + (extra_area * extra_rate)).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
 
     try:
         await db.commit()

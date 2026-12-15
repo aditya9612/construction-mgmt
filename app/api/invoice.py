@@ -39,6 +39,7 @@ from app.models.owner import Owner, OwnerTransaction
 from app.models.project import Project, ProjectMember, Task
 from app.models.quotation import QuotationMaster, QuotationStatus
 from app.models.user import User, ActivityLog, UserAttendance, UserRole
+from app.schemas.work_update import SortOrder
 import app.schemas.invoice as s
 from app.schemas.invoice import (
     AnalyticsSummaryOut,
@@ -100,10 +101,12 @@ async def _get_invoice_or_404(
     invoice_id: int,
     current_user: User,
     for_update: bool = False,
-) -> tuple[Invoice, Project]:
-    """Resolve Invoice -> Project -> Company ownership chain and verify access.
+) -> tuple[Invoice, Optional[Project]]:
+    """Resolve Invoice -> optional Project -> Company ownership chain and verify access.
 
-    Masks foreign/nonexistent/inaccessible invoices as 404 Not Found.
+    Central/non-project invoices (e.g. central equipment rental invoices where project_id is None)
+    are authorized strictly by company ownership. Masks foreign/nonexistent/inaccessible invoices
+    as 404 Not Found.
     """
     stmt = select(Invoice).where(Invoice.id == invoice_id)
     if for_update:
@@ -116,6 +119,16 @@ async def _get_invoice_or_404(
     if not is_super and current_user.company_id is not None:
         if invoice.company_id is not None and invoice.company_id != current_user.company_id:
             raise NotFoundError("Invoice not found")
+
+    if invoice.project_id is None:
+        # Non-project invoices cannot pass project-membership checks; require explicit
+        # company match for all non-super-admin callers.
+        if not is_super and (
+            current_user.company_id is None
+            or invoice.company_id != current_user.company_id
+        ):
+            raise NotFoundError("Invoice not found")
+        return invoice, None
 
     try:
         project = await assert_project_access_masked(
@@ -387,10 +400,43 @@ async def create_invoice_from_quotation(
 # ------------------ 3. LIST INVOICES ------------------
 
 
+_INVOICE_SORT_COLUMNS = {
+    s.InvoiceSortBy.ID.value: Invoice.id,
+    s.InvoiceSortBy.INVOICE_DATE.value: Invoice.invoice_date,
+    s.InvoiceSortBy.CREATED_AT.value: Invoice.created_at,
+    s.InvoiceSortBy.UPDATED_AT.value: Invoice.updated_at,
+    s.InvoiceSortBy.TOTAL_AMOUNT.value: Invoice.total_amount,
+    s.InvoiceSortBy.PENDING_AMOUNT.value: Invoice.pending_amount,
+}
+
+
+def _apply_invoice_sort(
+    stmt,
+    sort_by: s.InvoiceSortBy,
+    sort_order: SortOrder,
+):
+    """Apply deterministic invoice ordering with Invoice.id tiebreaker."""
+    col = _INVOICE_SORT_COLUMNS[sort_by.value]
+    is_asc = sort_order == SortOrder.ASC
+    primary = col.asc() if is_asc else col.desc()
+    if col is Invoice.id:
+        return stmt.order_by(primary)
+    tiebreaker = Invoice.id.asc() if is_asc else Invoice.id.desc()
+    return stmt.order_by(primary, tiebreaker)
+
+
 @router.get("", response_model=list[InvoiceOut])
 async def list_invoices(
     status_filter: Optional[InvoiceStatus] = Query(None, alias="status"),
     pending_only: bool = Query(False),
+    sort_by: s.InvoiceSortBy = Query(
+        s.InvoiceSortBy.ID,
+        description="Field to sort invoices by (default: id)",
+    ),
+    sort_order: SortOrder = Query(
+        SortOrder.DESC,
+        description="Sort direction: asc (oldest/lowest first) or desc (newest/highest first)",
+    ),
     limit: Optional[int] = Query(None, ge=1, le=500),
     offset: Optional[int] = Query(None, ge=0),
     db: AsyncSession = Depends(get_db_session),
@@ -404,7 +450,7 @@ async def list_invoices(
         stmt = stmt.where(Invoice.pending_amount > 0)
     if status_filter is not None:
         stmt = stmt.where(Invoice.status == status_filter)
-    stmt = stmt.order_by(Invoice.id.desc())
+    stmt = _apply_invoice_sort(stmt, sort_by, sort_order)
     if limit is not None:
         stmt = stmt.limit(limit)
     if offset is not None:
@@ -589,18 +635,19 @@ async def mark_paid(
 
     remaining = invoice.pending_amount
 
-    # Create transaction for remaining amount
-    txn = Transaction(
-        project_id=invoice.project_id,
-        invoice_id=invoice.id,
-        type="receipt",
-        amount=remaining,
-        mode=PaymentMode.ADJUSTMENT.value,
-        reference="auto-mark-paid",
-        created_by=current_user.id,
-    )
-
-    db.add(txn)
+    # Create project ledger transaction only when invoice belongs to a project
+    # (transactions.project_id is NOT NULL)
+    if invoice.project_id is not None:
+        txn = Transaction(
+            project_id=invoice.project_id,
+            invoice_id=invoice.id,
+            type="receipt",
+            amount=remaining,
+            mode=PaymentMode.ADJUSTMENT.value,
+            reference="auto-mark-paid",
+            created_by=current_user.id,
+        )
+        db.add(txn)
 
     # Update invoice correctly
     invoice.paid_amount += remaining
@@ -1163,17 +1210,19 @@ async def pay_invoice(
     if amount > invoice.pending_amount or (invoice.paid_amount or Decimal("0")) + amount > invoice.total_amount:
         raise ValidationError("Amount exceeds pending")
 
-    # 1. Create transaction
-    txn = Transaction(
-        project_id=invoice.project_id,
-        invoice_id=invoice.id,
-        type="receipt",
-        amount=amount,
-        mode=mode.value,
-        reference=reference or f"inv:{invoice.id}",
-        created_by=current_user.id,
-    )
-    db.add(txn)
+    # 1. Create project ledger transaction only when invoice belongs to a project
+    txn = None
+    if invoice.project_id is not None:
+        txn = Transaction(
+            project_id=invoice.project_id,
+            invoice_id=invoice.id,
+            type="receipt",
+            amount=amount,
+            mode=mode.value,
+            reference=reference or f"inv:{invoice.id}",
+            created_by=current_user.id,
+        )
+        db.add(txn)
 
     # 2. Update invoice
     invoice.paid_amount = (invoice.paid_amount or Decimal("0")) + amount
@@ -1195,9 +1244,10 @@ async def pay_invoice(
         try:
             ar_acc = await get_accounts_receivable(db, company_id=inv_company_id)
             cash_acc = await get_primary_cash_account(db, company_id=inv_company_id)
+            txn_id = txn.id if txn else None
             je = JournalEntry(
                 entry_type="Receipt",
-                journal_number=f"J-REC-{txn.id or 'INV'+str(invoice.id)}",
+                journal_number=f"J-REC-{txn_id or 'INV'+str(invoice.id)}",
                 entry_date=date.today(),
                 description=f"Payment received for Invoice {invoice.id}",
                 status="Posted",

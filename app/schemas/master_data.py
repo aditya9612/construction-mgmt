@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing import Optional
 from decimal import Decimal
 from app.core import enums as e
@@ -307,6 +307,73 @@ class MaterialMasterOut(MasterDataBase):
     is_active: bool
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class MaterialMasterBulkItem(BaseModel):
+
+    name: str
+    unit_id: Optional[int] = Field(None, gt=0)
+    unit_name: Optional[str] = None
+    category: Optional[str] = None
+    brand: Optional[str] = None
+    specification: Optional[str] = None
+    hsn_code: Optional[str] = None
+    default_rate: Optional[Decimal] = Field(None, ge=0)
+    minimum_stock_level: Optional[int] = Field(0, ge=0)
+    is_active: bool = True
+
+    @field_validator("name")
+    def validate_name(cls, v):
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError("Name cannot be empty")
+        stripped = v.strip()
+        if len(stripped) > 150:
+            raise ValueError("Name cannot exceed 150 characters")
+        return stripped
+
+    @field_validator("unit_name")
+    def validate_unit_name(cls, v):
+        if v is None:
+            return None
+        stripped = v.strip()
+        return stripped or None
+
+    @model_validator(mode="after")
+    def validate_unit_reference(self):
+        if self.unit_id is None and not self.unit_name:
+            raise ValueError("Either unit_id or unit_name must be provided")
+        return self
+
+
+class MaterialMasterBulkCreate(BaseModel):
+
+    items: list[MaterialMasterBulkItem] = Field(..., min_length=1, max_length=500)
+    skip_duplicates: bool = False
+
+
+class MaterialMasterBulkRowError(BaseModel):
+
+    row: int
+    field: str
+    message: str
+
+
+class MaterialMasterBulkSkippedItem(BaseModel):
+
+    row: int
+    name: str
+    reason: str
+
+
+class MaterialMasterBulkResponse(BaseModel):
+
+    success: bool = True
+    message: str
+    total_rows: int
+    created_count: int
+    skipped_count: int = 0
+    created_items: list[MaterialMasterOut]
+    skipped_items: list[MaterialMasterBulkSkippedItem] = []
 
 
 # =====================================================

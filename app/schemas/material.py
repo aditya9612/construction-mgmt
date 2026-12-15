@@ -347,6 +347,8 @@ class SupplierCreate(BaseSchema):
         max_length=255,
     )
 
+    material_master_ids: Optional[List[int]] = None
+
     @field_validator("supplier_name")
     def validate_name(cls, v):
 
@@ -418,6 +420,7 @@ class SupplierOut(BaseSchema):
     phone_email: Optional[str]
     gst_number: Optional[str]
     address: Optional[str]
+    material_master_ids: List[int] = Field(default_factory=list)
 
 
 class SupplierUpdate(BaseSchema):
@@ -426,10 +429,48 @@ class SupplierUpdate(BaseSchema):
     phone_email: Optional[str] = Field(None, max_length=100)
     gst_number: Optional[str] = Field(None, max_length=20)
     address: Optional[str] = Field(None, max_length=255)
+    material_master_ids: Optional[List[int]] = None
 
     @field_validator("gst_number")
     def validate_gst(cls, v):
         return normalize_and_validate_gst(v)
+
+
+class SupplierMaterialItemIn(BaseSchema):
+    material_master_id: int = Field(..., gt=0)
+    default_rate: Optional[Decimal] = Field(None, gt=0, max_digits=18, decimal_places=2)
+    lead_time_days: Optional[int] = Field(None, ge=0, le=365)
+
+
+class SupplierMaterialsAssignRequest(BaseSchema):
+    material_master_ids: Optional[List[int]] = None
+    materials: Optional[List[SupplierMaterialItemIn]] = None
+
+
+class SupplierMaterialOut(BaseSchema):
+    id: int
+    supplier_id: int
+    material_master_id: int
+    material_name: str
+    category: Optional[str] = None
+    unit_id: Optional[int] = None
+    unit_name: Optional[str] = None
+    brand: Optional[str] = None
+    unique_code: Optional[str] = None
+    default_rate: Optional[Decimal] = None
+    lead_time_days: Optional[int] = None
+    is_active: bool = True
+
+
+class MaterialSupplierOut(BaseSchema):
+    supplier_id: int
+    supplier_name: str
+    contact_person: Optional[str] = None
+    phone_email: Optional[str] = None
+    gst_number: Optional[str] = None
+    default_rate: Optional[Decimal] = None
+    lead_time_days: Optional[int] = None
+    is_active: bool = True
 
 
 # ================= PURCHASE ORDER =================
