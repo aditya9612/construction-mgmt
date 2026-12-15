@@ -1,4 +1,5 @@
 from datetime import date, datetime, time
+from html import escape
 from io import BytesIO
 import os
 from typing import Annotated, List
@@ -21,9 +22,9 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from reportlab.lib import colors
-from reportlab.lib.enums import TA_CENTER
+from reportlab.lib.enums import TA_CENTER, TA_LEFT
 from reportlab.lib.pagesizes import A4, landscape
-from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import inch
 from reportlab.platypus import (
     Paragraph,
@@ -596,6 +597,26 @@ def export_work_updates_pdf(
 
     normal_style = styles["BodyText"]
 
+    cell_left_style = ParagraphStyle(
+        "WorkUpdateCellLeft",
+        parent=styles["BodyText"],
+        fontName="Helvetica",
+        fontSize=8,
+        leading=10,
+        alignment=TA_LEFT,
+        wordWrap="CJK",
+    )
+    cell_center_style = ParagraphStyle(
+        "WorkUpdateCellCenter",
+        parent=cell_left_style,
+        alignment=TA_CENTER,
+    )
+    status_cell_style = ParagraphStyle(
+        "WorkUpdateStatusCell",
+        parent=cell_center_style,
+        fontName="Helvetica-Bold",
+    )
+
     footer_style = styles["Normal"]
     footer_style.alignment = TA_CENTER
     footer_style.textColor = colors.grey
@@ -646,14 +667,35 @@ def export_work_updates_pdf(
     for item in work_updates:
         table_data.append(
             [
-                item.business_id or "",
-                str(item.work_date) if item.work_date else "",
-                item.project.project_name if item.project else "",
-                item.task.title if item.task else "",
-                item.created_by.full_name if item.created_by else "",
-                (item.work_description or "")[:60],
-                str(round(float(item.total_hours or 0), 2)),
-                (item.status or "").upper(),
+                Paragraph(escape(item.business_id or ""), cell_center_style),
+                Paragraph(
+                    escape(str(item.work_date) if item.work_date else ""),
+                    cell_center_style,
+                ),
+                Paragraph(
+                    escape(item.project.project_name if item.project else ""),
+                    cell_left_style,
+                ),
+                Paragraph(
+                    escape(item.task.title if item.task else ""),
+                    cell_left_style,
+                ),
+                Paragraph(
+                    escape(item.created_by.full_name if item.created_by else ""),
+                    cell_left_style,
+                ),
+                Paragraph(
+                    escape((item.work_description or "")[:120]),
+                    cell_left_style,
+                ),
+                Paragraph(
+                    escape(str(round(float(item.total_hours or 0), 2))),
+                    cell_center_style,
+                ),
+                Paragraph(
+                    escape((item.status or "").upper()),
+                    status_cell_style,
+                ),
             ]
         )
 
@@ -848,6 +890,22 @@ async def create_work_update(
 # the dynamic "/{work_update_id}" route.
 
 
+def _work_update_search_clause(search: str, *, include_project: bool = False):
+    """Build case-insensitive search predicate matching real ORM columns."""
+    like = f"%{search}%"
+    clauses = [
+        WorkUpdate.business_id.ilike(like),
+        WorkUpdate.work_description.ilike(like),
+        WorkUpdate.before_remarks.ilike(like),
+        WorkUpdate.after_remarks.ilike(like),
+        WorkUpdate.task.has(Task.title.ilike(like)),
+        WorkUpdate.created_by.has(User.full_name.ilike(like)),
+    ]
+    if include_project:
+        clauses.append(WorkUpdate.project.has(Project.project_name.ilike(like)))
+    return or_(*clauses)
+
+
 @router.get(
     "/my",
     response_model=s.WorkUpdateListOut,
@@ -925,18 +983,7 @@ async def get_my_work_updates(
     # that a plain JOIN would introduce when combined with the `images`
     # eager-load, and keeps the query index-friendly.
     if search:
-        like = f"%{search}%"
-        query = query.where(
-            or_(
-                WorkUpdate.business_id.ilike(like),
-                WorkUpdate.work_description.ilike(like),
-                WorkUpdate.before_remarks.ilike(like),
-                WorkUpdate.after_remarks.ilike(like),
-                WorkUpdate.project.has(Project.name.ilike(like)),
-                WorkUpdate.task.has(Task.name.ilike(like)),
-                WorkUpdate.created_by.has(User.full_name.ilike(like)),
-            )
-        )
+        query = query.where(_work_update_search_clause(search, include_project=True))
 
     total = await db.scalar(select(func.count()).select_from(query.subquery()))
     total = total or 0
@@ -1055,17 +1102,7 @@ async def get_project_timeline(
         query = query.where(WorkUpdate.work_date <= end_date)
 
     if search:
-        like = f"%{search}%"
-        query = query.where(
-            or_(
-                WorkUpdate.business_id.ilike(like),
-                WorkUpdate.work_description.ilike(like),
-                WorkUpdate.before_remarks.ilike(like),
-                WorkUpdate.after_remarks.ilike(like),
-                WorkUpdate.task.has(Task.name.ilike(like)),
-                WorkUpdate.created_by.has(User.full_name.ilike(like)),
-            )
-        )
+        query = query.where(_work_update_search_clause(search, include_project=False))
 
     total = await db.scalar(select(func.count()).select_from(query.subquery()))
     total = total or 0
