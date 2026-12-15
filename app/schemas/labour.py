@@ -1,10 +1,9 @@
 from decimal import Decimal
-from typing import Optional, List, Dict, Any
+from typing import Annotated, Optional, List, Dict, Any
 from datetime import date, time, datetime
 from fastapi import Form
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, BeforeValidator, EmailStr, field_validator
 from app.core import enums as e
-from pydantic import EmailStr
 from app.core.validators import (
     validate_aadhaar,
     validate_mobile,
@@ -16,6 +15,23 @@ from app.core.validators import (
 # ======================
 # LABOUR (GLOBAL NOW)
 # ======================
+def _normalize_optional_email(v):
+    """Treat blank/placeholder email inputs as None and normalize valid email casing."""
+    if v is None:
+        return None
+    if isinstance(v, str):
+        cleaned = v.strip().lower()
+        if not cleaned or cleaned in {"null", "none", "undefined"}:
+            return None
+        return cleaned
+    return v
+
+
+OptionalNormalizedEmail = Annotated[
+    Optional[EmailStr], BeforeValidator(_normalize_optional_email)
+]
+
+
 class LabourCreate(BaseModel):
     aadhaar_number: Optional[str] = None
 
@@ -23,7 +39,7 @@ class LabourCreate(BaseModel):
 
     mobile_number: str
 
-    email: Optional[EmailStr] = None
+    email: OptionalNormalizedEmail = None
 
     pan_number: Optional[str] = None
     address: Optional[str] = None
@@ -86,7 +102,7 @@ class LabourUpdate(BaseModel):
 
     mobile_number: Optional[str] = None
 
-    email: Optional[EmailStr] = None
+    email: OptionalNormalizedEmail = None
 
     pan_number: Optional[str] = None
 

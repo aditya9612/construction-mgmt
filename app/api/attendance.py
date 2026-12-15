@@ -24,7 +24,7 @@ from app.schemas.user import (
     ProxyBulkCheckOutForm,
 )
 from datetime import datetime, date, timedelta, timezone
-from app.utils.common import assert_project_access
+from app.utils.common import assert_project_access, assert_users_active
 from app.utils.helpers import calculate_distance
 from app.utils.timezone import get_naive_utc_now, localize_datetime, make_naive_utc
 from app.core.validators import (
@@ -114,6 +114,11 @@ async def check_in(
     await _validate_required_attendance_image(
         check_in_image,
         field_label="Check-in image",
+    )
+    await assert_users_active(
+        db,
+        user_ids=[current_user.id],
+        context="mark attendance for",
     )
 
     # Auto-generate UTC in_time
@@ -721,14 +726,35 @@ async def proxy_check_in(
     if payload.project_id:
         await assert_project_access(db, project_id=payload.project_id, current_user=current_user)
 
+    unique_user_ids = list(dict.fromkeys(payload.user_ids))
 
-    if current_user.company_id:
-        users = (await db.execute(select(User.id).where(User.id.in_(payload.user_ids), User.company_id == current_user.company_id))).scalars().all()
-        if len(users) != len(payload.user_ids):
+    if current_user.company_id and unique_user_ids:
+        users = (
+            await db.execute(
+                select(User.id).where(
+                    User.id.in_(unique_user_ids),
+                    User.company_id == current_user.company_id,
+                )
+            )
+        ).scalars().all()
+        if len(users) != len(unique_user_ids):
             raise HTTPException(status_code=403, detail="Cross-tenant proxy check-in not allowed")
 
+    if unique_user_ids:
+        existing_user_count = await db.scalar(
+            select(func.count()).select_from(User).where(User.id.in_(unique_user_ids))
+        )
+        if int(existing_user_count or 0) != len(unique_user_ids):
+            raise HTTPException(status_code=404, detail="One or more users not found")
+
+    await assert_users_active(
+        db,
+        user_ids=unique_user_ids,
+        context="mark bulk attendance for",
+    )
+
     checked_in_count = 0
-    for uid in payload.user_ids:
+    for uid in unique_user_ids:
         # Check if already checked in today
         result = await db.execute(
             select(UserAttendance).where(

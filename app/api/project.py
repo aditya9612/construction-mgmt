@@ -51,7 +51,7 @@ from app.core.dependencies import (
     require_roles,
     require_permission,
 )
-from app.utils.common import assert_project_access, assert_task_project
+from app.utils.common import assert_project_access, assert_task_project, assert_users_active
 import shutil
 import uuid
 import os
@@ -1512,6 +1512,8 @@ class ProjectMembersService:
         if user is None:
             raise NotFoundError("User not found")
 
+        await assert_users_active(db, user_ids=[user_id], context="assign project to")
+
         existing = await self.members_repo.get_member(
             db,
             project_id=project_id,
@@ -1864,6 +1866,38 @@ class TasksService:
             task_icon=task.task_icon,
         )
 
+    async def _validate_task_assignees(
+        self,
+        db: AsyncSession,
+        current_user: User,
+        *,
+        project_id: int,
+        user_ids: list[int],
+    ) -> None:
+        """Ensure every task assignee exists in tenant, is active, and is a project member."""
+        if not user_ids:
+            return
+
+        for uid in user_ids:
+            user_query = select(User).where(User.id == uid)
+            if getattr(current_user, "is_super_admin", False) is not True:
+                user_query = user_query.where(User.company_id == current_user.company_id)
+            assigned_user = await db.scalar(user_query)
+            if assigned_user is None:
+                raise NotFoundError(f"User {uid} not found")
+
+        await assert_users_active(db, user_ids=user_ids, context="assign task to")
+
+        for uid in user_ids:
+            is_member = await db.scalar(
+                select(m.ProjectMember).where(
+                    m.ProjectMember.project_id == project_id,
+                    m.ProjectMember.user_id == uid,
+                )
+            )
+            if not is_member:
+                raise ValidationError(f"User {uid} not part of project")
+
     async def create_task(
         self,
         db: AsyncSession,
@@ -1927,23 +1961,13 @@ class TasksService:
 
         final_user_ids_list = list(final_user_ids)
 
-        # Validate all users
-        for uid in final_user_ids_list:
-            user_query = select(User).where(User.id == uid)
-            if getattr(current_user, "is_super_admin", False) is not True:
-                user_query = user_query.where(User.company_id == current_user.company_id)
-            assigned_user = await db.scalar(user_query)
-            if assigned_user is None:
-                raise NotFoundError(f"User {uid} not found")
-
-            is_member = await db.scalar(
-                select(m.ProjectMember).where(
-                    m.ProjectMember.project_id == project_id,
-                    m.ProjectMember.user_id == uid,
-                )
-            )
-            if not is_member:
-                raise ValidationError(f"User {uid} not part of project")
+        # Validate all users (tenant, active status, project membership)
+        await self._validate_task_assignees(
+            db,
+            current_user,
+            project_id=project_id,
+            user_ids=final_user_ids_list,
+        )
 
         data["created_by_user_id"] = current_user.id
 
@@ -2157,22 +2181,12 @@ class TasksService:
             if not final_user_ids_list:
                 raise ValidationError("assigned_user_ids cannot be empty")
 
-            for uid in final_user_ids_list:
-                user_query = select(User).where(User.id == uid)
-                if getattr(current_user, "is_super_admin", False) is not True:
-                    user_query = user_query.where(User.company_id == current_user.company_id)
-                assigned_user = await db.scalar(user_query)
-                if assigned_user is None:
-                    raise NotFoundError(f"User {uid} not found")
-
-                is_member = await db.scalar(
-                    select(m.ProjectMember).where(
-                        m.ProjectMember.project_id == project_id,
-                        m.ProjectMember.user_id == uid,
-                    )
-                )
-                if not is_member:
-                    raise ValidationError(f"User {uid} not part of project")
+            await self._validate_task_assignees(
+                db,
+                current_user,
+                project_id=project_id,
+                user_ids=final_user_ids_list,
+            )
 
         try:
             await self.tasks_repo.update_task(db, obj=obj, data=data)
@@ -2252,21 +2266,12 @@ class TasksService:
     ):
         obj = await _get_scoped_task(db, project_id, task_id, current_user, for_update=True)
 
-        user_query = select(User).where(User.id == new_user_id)
-        if getattr(current_user, "is_super_admin", False) is not True:
-            user_query = user_query.where(User.company_id == current_user.company_id)
-        new_user = await db.scalar(user_query)
-        if not new_user:
-            raise NotFoundError("User not found")
-
-        is_member = await db.scalar(
-            select(m.ProjectMember).where(
-                m.ProjectMember.project_id == project_id,
-                m.ProjectMember.user_id == new_user_id,
-            )
+        await self._validate_task_assignees(
+            db,
+            current_user,
+            project_id=project_id,
+            user_ids=[new_user_id],
         )
-        if not is_member:
-            raise ValidationError("User not part of project")
 
         # Overwrite assignments with this single new user
         await db.execute(
