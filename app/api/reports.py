@@ -9,9 +9,11 @@ from typing import Optional, Sequence
 from starlette.concurrency import run_in_threadpool
 
 from reportlab.lib import colors
+from reportlab.lib.enums import TA_LEFT, TA_CENTER, TA_RIGHT
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.units import inch, cm
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.pdfgen import canvas as pdfcanvas
 from reportlab.platypus import (
     SimpleDocTemplate,
     Table,
@@ -28,7 +30,9 @@ from openpyxl.utils import get_column_letter
 
 # ─────────────────────────── COLOR PALETTE ──────────────────────────────────
 NAVY_BLUE = colors.HexColor("#0B2B5C")
+SLATE_GRAY = colors.HexColor("#475569")
 LIGHT_GRAY = colors.HexColor("#F8F9FA")
+TOTAL_ROW_BG = colors.HexColor("#EEF2F6")
 BORDER_GRAY = colors.HexColor("#E2E8F0")
 GREEN = colors.HexColor("#27AE60")
 RED = colors.HexColor("#E74C3C")
@@ -66,12 +70,18 @@ class PdfReportBuilder:
         subtitle: Optional[str] = None,
         company_name: Optional[str] = None,
         logo_path: Optional[str] = None,
+        center_header: bool = True,
+        logo_max_width: float = 1.20 * inch,
+        logo_max_height: float = 0.50 * inch,
     ):
         import io
 
         self.stream = io.BytesIO()
         self.company_name = company_name
         self.logo_path = logo_path
+        self.center_header = center_header
+        self.logo_max_width = logo_max_width
+        self.logo_max_height = logo_max_height
         pagesize = landscape(A4) if landscape_mode else A4
         self.doc = SimpleDocTemplate(
             self.stream,
@@ -90,79 +100,205 @@ class PdfReportBuilder:
         self.title_style = ParagraphStyle(
             "RptTitle",
             parent=styles["Heading1"],
-            fontSize=18,
+            fontSize=16,
+            leading=20,
             textColor=NAVY_BLUE,
-            alignment=0,
-            spaceAfter=15,
+            alignment=TA_LEFT,
+            spaceAfter=6,
             fontName="Helvetica-Bold",
+        )
+        self.title_right_style = ParagraphStyle(
+            "RptTitleRight",
+            parent=self.title_style,
+            alignment=TA_RIGHT,
+            spaceAfter=0,
+        )
+        self.title_center_style = ParagraphStyle(
+            "RptTitleCenter",
+            parent=self.title_style,
+            fontSize=14.5,
+            leading=17,
+            alignment=TA_CENTER,
+            spaceBefore=0,
+            spaceAfter=0,
+        )
+        self.subtitle_style = ParagraphStyle(
+            "RptSubtitle",
+            fontSize=8.5,
+            leading=12,
+            textColor=SLATE_GRAY,
+            fontName="Helvetica",
+            spaceBefore=4,
+            spaceAfter=4,
+        )
+        self.subtitle_center_style = ParagraphStyle(
+            "RptSubtitleCenter",
+            parent=self.subtitle_style,
+            alignment=TA_CENTER,
         )
         self.heading2_style = ParagraphStyle(
             "RptH2",
             parent=styles["Heading2"],
-            fontSize=12,
+            fontSize=11,
+            leading=14,
             textColor=NAVY_BLUE,
-            spaceBefore=6,
-            spaceAfter=10,
+            spaceBefore=8,
+            spaceAfter=6,
             fontName="Helvetica-Bold",
+            keepWithNext=True,
         )
         self.normal_style = ParagraphStyle(
             "RptNormal",
             fontSize=9,
             textColor=colors.black,
             fontName="Helvetica",
-            leading=11,
+            leading=12,
         )
         self.bold_style = ParagraphStyle(
             "RptBold",
             fontSize=9,
             textColor=colors.black,
             fontName="Helvetica-Bold",
-            leading=11,
+            leading=12,
         )
         self.small_style = ParagraphStyle(
             "RptSmall",
-            fontSize=7.5,
+            fontSize=8,
             textColor=colors.black,
             fontName="Helvetica",
-            leading=9,
+            leading=10.5,
         )
+        self.small_bold_style = ParagraphStyle(
+            "RptSmallBold",
+            fontSize=8,
+            textColor=colors.black,
+            fontName="Helvetica-Bold",
+            leading=10.5,
+        )
+        self.table_header_style = ParagraphStyle(
+            "RptTableHeader",
+            fontSize=8.5,
+            textColor=colors.white,
+            fontName="Helvetica-Bold",
+            leading=10.5,
+        )
+        self._aligned_style_cache = {}
 
         self._add_header(title, subtitle)
 
+    def _get_aligned_style(self, base_style: ParagraphStyle, align: str) -> ParagraphStyle:
+        align_upper = (align or "LEFT").upper()
+        if align_upper == "LEFT":
+            return base_style
+        key = (base_style.name, align_upper)
+        if key not in self._aligned_style_cache:
+            align_map = {"CENTER": TA_CENTER, "RIGHT": TA_RIGHT, "LEFT": TA_LEFT}
+            self._aligned_style_cache[key] = ParagraphStyle(
+                f"{base_style.name}_{align_upper}",
+                parent=base_style,
+                alignment=align_map.get(align_upper, TA_LEFT),
+            )
+        return self._aligned_style_cache[key]
+
     # ---------------------------------------------------------------
+    def _load_logo_flowable(self, resolved_logo: str) -> Optional[Image]:
+        if not os.path.exists(resolved_logo):
+            return None
+        try:
+            import io
+            from PIL import Image as PILImage
+
+            with PILImage.open(resolved_logo) as pil_im:
+                rgba = pil_im.convert("RGBA")
+                bg = PILImage.new("RGBA", rgba.size, (255, 255, 255, 255))
+                flat = PILImage.alpha_composite(bg, rgba).convert("RGB")
+                gray = flat.convert("L")
+                mask = gray.point(lambda p: 255 if p < 240 else 0)
+                bbox = mask.getbbox()
+                if bbox:
+                    flat = flat.crop(bbox)
+                buf = io.BytesIO()
+                flat.save(buf, format="PNG")
+                buf.seek(0)
+                return Image(
+                    buf,
+                    width=self.logo_max_width,
+                    height=self.logo_max_height,
+                    kind="proportional",
+                )
+        except Exception:
+            try:
+                return Image(
+                    resolved_logo,
+                    width=self.logo_max_width,
+                    height=self.logo_max_height,
+                    kind="proportional",
+                )
+            except Exception:
+                return None
+
     def _add_header(self, title: str, subtitle: Optional[str]):
         from xml.sax.saxutils import escape
 
         resolved_logo = self.logo_path if (self.logo_path and os.path.exists(self.logo_path)) else LOGO_PATH
-        logo_img = None
-        if os.path.exists(resolved_logo):
-            try:
-                logo_img = Image(resolved_logo, width=2 * inch, height=0.75 * inch)
-            except Exception:
-                logo_img = None
+        logo_img = self._load_logo_flowable(resolved_logo)
         if logo_img is None:
             brand = escape(self.company_name or "INFRA PILOT")
-            logo_img = Paragraph(f"<b>{brand}</b>", self.title_style)
-
-        title_para = Paragraph(f"<b>{title}</b>", self.title_style)
-        header_data = [[logo_img, title_para]]
-        header_table = Table(
-            header_data, colWidths=[2.5 * inch, self.usable_width - 2.5 * inch]
-        )
-        header_table.setStyle(
-            TableStyle(
-                [
-                    ("ALIGN", (0, 0), (0, 0), "LEFT"),
-                    ("ALIGN", (1, 0), (1, 0), "RIGHT"),
-                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
-                ]
+            brand_style = ParagraphStyle(
+                "RptBrandFallback",
+                parent=self.title_style,
+                fontSize=11,
+                leading=14,
+                spaceAfter=0,
             )
-        )
-        self.elements.append(header_table)
-        if subtitle:
-            self.elements.append(Paragraph(subtitle, self.normal_style))
-        self.elements.append(Spacer(1, 0.15 * inch))
+            logo_img = Paragraph(f"<b>{brand}</b>", brand_style)
+
+        if self.center_header:
+            title_para = Paragraph(f"<b>{title}</b>", self.title_center_style)
+            side_w = max(self.logo_max_width + 0.15 * inch, 1.45 * inch)
+            center_w = self.usable_width - 2 * side_w
+            header_table = Table(
+                [[logo_img, title_para, ""]],
+                colWidths=[side_w, center_w, side_w],
+            )
+            header_table.setStyle(
+                TableStyle(
+                    [
+                        ("ALIGN", (0, 0), (0, 0), "LEFT"),
+                        ("ALIGN", (1, 0), (1, 0), "CENTER"),
+                        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                        ("TOPPADDING", (0, 0), (-1, -1), 4),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                        ("LINEBELOW", (0, 0), (-1, -1), 1.5, NAVY_BLUE),
+                    ]
+                )
+            )
+            self.elements.append(header_table)
+            if subtitle:
+                self.elements.append(Paragraph(subtitle, self.subtitle_center_style))
+        else:
+            title_para = Paragraph(f"<b>{title}</b>", self.title_right_style)
+            header_data = [[logo_img, title_para]]
+            header_table = Table(
+                header_data, colWidths=[2.3 * inch, self.usable_width - 2.3 * inch]
+            )
+            header_table.setStyle(
+                TableStyle(
+                    [
+                        ("ALIGN", (0, 0), (0, 0), "LEFT"),
+                        ("ALIGN", (1, 0), (1, 0), "RIGHT"),
+                        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                        ("LINEBELOW", (0, 0), (-1, -1), 1.5, NAVY_BLUE),
+                    ]
+                )
+            )
+            self.elements.append(header_table)
+            if subtitle:
+                self.elements.append(Paragraph(subtitle, self.subtitle_style))
+        self.elements.append(Spacer(1, 0.14 * inch))
 
     def _next_no(self) -> int:
         self._section_no += 1
@@ -176,23 +312,32 @@ class PdfReportBuilder:
         no = self._next_no()
         data = []
         for label1, value1, label2, value2 in rows:
+            v1 = value1 if isinstance(value1, Paragraph) else str(value1)
+            v2 = value2 if isinstance(value2, Paragraph) else str(value2)
             data.append(
                 [
                     Paragraph(f"<b>{label1}</b>", self.bold_style),
-                    str(value1),
+                    v1,
                     Paragraph(f"<b>{label2}</b>", self.bold_style),
-                    str(value2),
+                    v2,
                 ]
             )
         col_w = self.usable_width / 6
-        table = Table(data, colWidths=[col_w, 2 * col_w, col_w, 2 * col_w])
+        table = Table(
+            data,
+            colWidths=[col_w * 1.15, col_w * 1.85, col_w * 1.15, col_w * 1.85],
+        )
         table.setStyle(
             TableStyle(
                 [
                     ("BACKGROUND", (0, 0), (0, -1), LIGHT_GRAY),
                     ("BACKGROUND", (2, 0), (2, -1), LIGHT_GRAY),
                     ("GRID", (0, 0), (-1, -1), 0.5, BORDER_GRAY),
+                    ("FONTNAME", (0, 0), (-1, -1), "Helvetica"),
                     ("FONTSIZE", (0, 0), (-1, -1), 9),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
                     ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
                     ("TOPPADDING", (0, 0), (-1, -1), 6),
                 ]
@@ -200,7 +345,7 @@ class PdfReportBuilder:
         )
         self.elements.append(Paragraph(f"{no}. {heading}", self.heading2_style))
         self.elements.append(table)
-        self.elements.append(Spacer(1, 0.2 * inch))
+        self.elements.append(Spacer(1, 0.16 * inch))
         return self
 
     def add_summary_box(self, heading: str, lines: Sequence[str]):
@@ -225,7 +370,7 @@ class PdfReportBuilder:
         )
         self.elements.append(Paragraph(f"{no}. {heading}", self.heading2_style))
         self.elements.append(box)
-        self.elements.append(Spacer(1, 0.2 * inch))
+        self.elements.append(Spacer(1, 0.16 * inch))
         return self
 
     def add_section_table(
@@ -236,19 +381,45 @@ class PdfReportBuilder:
         col_widths: Optional[Sequence[float]] = None,
         empty_text: str = "No records found.",
         total_row: Optional[Sequence] = None,
+        col_alignments: Optional[Sequence[str]] = None,
     ):
         no = self._next_no()
         self.elements.append(Paragraph(f"{no}. {heading}", self.heading2_style))
         if not rows:
             self.elements.append(Paragraph(empty_text, self.normal_style))
-            self.elements.append(Spacer(1, 0.2 * inch))
+            self.elements.append(Spacer(1, 0.16 * inch))
             return self
 
         if col_widths is None:
             col_widths = [self.usable_width / len(headers)] * len(headers)
 
-        header_row = [Paragraph(f"<b>{h}</b>", self.small_style) for h in headers]
-        data_rows = [[Paragraph(str(v), self.small_style) for v in row] for row in rows]
+        alignments = [
+            (col_alignments[idx].upper() if col_alignments and idx < len(col_alignments) else "LEFT")
+            for idx in range(len(headers))
+        ]
+
+        header_row = [
+            Paragraph(
+                f"<b>{h}</b>",
+                self._get_aligned_style(self.table_header_style, alignments[idx]),
+            )
+            for idx, h in enumerate(headers)
+        ]
+        data_rows = [
+            [
+                v
+                if isinstance(v, Paragraph)
+                else Paragraph(
+                    str(v),
+                    self._get_aligned_style(
+                        self.small_style,
+                        alignments[idx] if idx < len(alignments) else "LEFT",
+                    ),
+                )
+                for idx, v in enumerate(row)
+            ]
+            for row in rows
+        ]
         table_data = [header_row] + data_rows
 
         style_cmds = [
@@ -262,29 +433,46 @@ class PdfReportBuilder:
                 (-1, len(data_rows)),
                 [colors.white, LIGHT_GRAY],
             ),
-            ("FONTSIZE", (0, 0), (-1, -1), 7.5),
-            ("TOPPADDING", (0, 0), (-1, -1), 4),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("FONTSIZE", (0, 0), (-1, -1), 8),
+            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ]
+        for idx, align in enumerate(alignments):
+            if align in ("LEFT", "CENTER", "RIGHT"):
+                style_cmds.append(("ALIGN", (idx, 0), (idx, -1), align))
 
         if total_row is not None:
             total_row_p = [
-                Paragraph(f"<b>{v}</b>", self.small_style) for v in total_row
+                v
+                if isinstance(v, Paragraph)
+                else Paragraph(
+                    f"<b>{v}</b>",
+                    self._get_aligned_style(
+                        self.small_bold_style,
+                        alignments[idx] if idx < len(alignments) else "LEFT",
+                    ),
+                )
+                for idx, v in enumerate(total_row)
             ]
             table_data.append(total_row_p)
             total_idx = len(table_data) - 1
             style_cmds.append(
-                ("BACKGROUND", (0, total_idx), (-1, total_idx), LIGHT_GRAY)
+                ("BACKGROUND", (0, total_idx), (-1, total_idx), TOTAL_ROW_BG)
             )
             style_cmds.append(
-                ("LINEABOVE", (0, total_idx), (-1, total_idx), 1, NAVY_BLUE)
+                ("LINEABOVE", (0, total_idx), (-1, total_idx), 1.2, NAVY_BLUE)
+            )
+            style_cmds.append(
+                ("LINEBELOW", (0, total_idx), (-1, total_idx), 1.0, NAVY_BLUE)
             )
 
         table = Table(table_data, colWidths=col_widths, repeatRows=1)
         table.setStyle(TableStyle(style_cmds))
         self.elements.append(table)
-        self.elements.append(Spacer(1, 0.2 * inch))
+        self.elements.append(Spacer(1, 0.16 * inch))
         return self
 
     def add_paragraph(self, text: str, bold: bool = False):
@@ -304,7 +492,7 @@ class PdfReportBuilder:
     ):
         page_w = self.page_width
 
-        def add_footer(canvas, doc_):
+        def add_footer(canvas, page_num: int):
             canvas.saveState()
             canvas.setFont("Helvetica", 8)
             canvas.setStrokeColor(NAVY_BLUE)
@@ -318,10 +506,28 @@ class PdfReportBuilder:
             canvas.drawString(page_w - 5 * cm, 1.2 * cm, "Approved By: ______________")
 
             canvas.drawString(cm, 0.8 * cm, footer_note)
-            canvas.drawRightString(page_w - cm, 0.8 * cm, f"Page {doc_.page}")
+            canvas.drawRightString(page_w - cm, 0.8 * cm, f"Page {page_num}")
             canvas.restoreState()
 
-        self.doc.build(self.elements, onFirstPage=add_footer, onLaterPages=add_footer)
+        class _LastPageFooterCanvas(pdfcanvas.Canvas):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._saved_page_states = []
+
+            def showPage(self):
+                self._saved_page_states.append(dict(self.__dict__))
+                self._startPage()
+
+            def save(self):
+                total_pages = len(self._saved_page_states)
+                for idx, state in enumerate(self._saved_page_states, start=1):
+                    self.__dict__.update(state)
+                    if idx == total_pages:
+                        add_footer(self, idx)
+                    super().showPage()
+                super().save()
+
+        self.doc.build(self.elements, canvasmaker=_LastPageFooterCanvas)
         self.stream.seek(0)
         return self.stream
 
@@ -511,6 +717,34 @@ router = APIRouter(
     tags=["Reports"],
     dependencies=[Depends(require_feature("advanced_reports", "Reports & Analytics"))],
 )
+
+
+async def _resolve_company_branding(
+    db: AsyncSession, company_id: Optional[int]
+) -> tuple[Optional[str], Optional[str]]:
+    """Return (company_name, logo_path) from CompanySettings or Company."""
+    if not company_id:
+        return None, None
+    from app.models.company import Company
+    from app.models.settings import CompanySettings
+
+    company_name = None
+    logo_path = None
+    comp_settings = await db.scalar(
+        select(CompanySettings).where(CompanySettings.company_id == company_id)
+    )
+    if comp_settings:
+        company_name = comp_settings.company_name
+        raw_logo = comp_settings.company_logo
+        if isinstance(raw_logo, str) and raw_logo.strip():
+            candidate = raw_logo.lstrip("/")
+            if os.path.exists(candidate):
+                logo_path = candidate
+    if not company_name:
+        comp_obj = await db.get(Company, company_id)
+        if comp_obj:
+            company_name = comp_obj.name
+    return company_name, logo_path
 
 
 # ===================== PROJECT REPORTS =====================
@@ -904,6 +1138,316 @@ async def procurement_efficiency_report(
 # =====================================================================
 # PROJECT FINANCIAL HEALTH REPORT
 # =====================================================================
+def _status_color_hex(status: str) -> str:
+    s = (status or "").upper()
+    if s in ("HEALTHY", "PAID"):
+        return GREEN_HEX
+    if s in ("MODERATE", "SUBMITTED"):
+        return ORANGE_HEX
+    if s in ("CRITICAL", "OVER_BUDGET", "REJECTED"):
+        return RED_HEX
+    if s == "APPROVED":
+        return NAVY_HEX
+    return "475569"
+
+
+def _build_financial_health_pdf(
+    report_dto: ProjectFinancialHealthReportDTO,
+    project_business_id: Optional[str] = None,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
+    company_name: Optional[str] = None,
+    logo_path: Optional[str] = None,
+):
+    from xml.sax.saxutils import escape
+
+    def esc(val: object, max_len: int = 120) -> str:
+        if val is None or val == "":
+            return "-"
+        s = str(val).strip()
+        if not s:
+            return "-"
+        if max_len and len(s) > max_len:
+            s = s[: max_len - 3] + "..."
+        return escape(s)
+
+    summary = report_dto.summary
+    billing = report_dto.billing_overview
+    expenses = report_dto.expenses_overview
+    pending = report_dto.pending_payments
+
+    if date_from and date_to:
+        period_label = f"{date_from.strftime('%d %b %Y')} to {date_to.strftime('%d %b %Y')}"
+    elif date_from:
+        period_label = f"From {date_from.strftime('%d %b %Y')}"
+    elif date_to:
+        period_label = f"Up to {date_to.strftime('%d %b %Y')}"
+    else:
+        period_label = "All Time"
+
+    proj_ref = f"{project_business_id} (ID: {summary.project_id})" if project_business_id else str(summary.project_id)
+    generated_label = date.today().strftime("%d %b %Y")
+
+    b = PdfReportBuilder(
+        title="PROJECT FINANCIAL HEALTH REPORT",
+        subtitle=(
+            f"<b>Project:</b> {esc(summary.project_name)} ({esc(proj_ref)})"
+            f"  |  <b>Period:</b> {esc(period_label)}"
+            f"  |  <b>Generated:</b> {generated_label}"
+        ),
+        company_name=company_name,
+        logo_path=logo_path,
+        center_header=True,
+        logo_max_width=1.20 * inch,
+        logo_max_height=0.50 * inch,
+    )
+    w = b.usable_width
+
+    status_hex = _status_color_hex(summary.financial_health_status)
+    score_hex = (
+        GREEN_HEX if summary.health_score >= 75 else (ORANGE_HEX if summary.health_score >= 50 else RED_HEX)
+    )
+    profit_hex = GREEN_HEX if summary.net_profit >= 0 else RED_HEX
+    cashflow_hex = GREEN_HEX if pending.net_cashflow_position >= 0 else RED_HEX
+    util_hex = (
+        RED_HEX
+        if summary.budget_utilization_percent > 100
+        else (ORANGE_HEX if summary.budget_utilization_percent > 80 else NAVY_HEX)
+    )
+
+    val_right_bold = b._get_aligned_style(b.small_bold_style, "RIGHT")
+
+    # 1. PROJECT & HEALTH SUMMARY
+    b.add_info_table(
+        [
+            (
+                "Project Name",
+                Paragraph(esc(summary.project_name), b.normal_style),
+                "Project Code / ID",
+                Paragraph(esc(proj_ref), b.normal_style),
+            ),
+            (
+                "Report Period",
+                Paragraph(esc(period_label), b.normal_style),
+                "Generated On",
+                Paragraph(generated_label, b.normal_style),
+            ),
+            (
+                "Budget Amount",
+                Paragraph(f"<b>Rs. {summary.budget_amount:,.2f}</b>", b.normal_style),
+                "Financial Status",
+                Paragraph(
+                    f'<font color="#{status_hex}"><b>{esc(summary.financial_health_status)}</b></font>',
+                    b.normal_style,
+                ),
+            ),
+            (
+                "Health Score",
+                Paragraph(
+                    f'<font color="#{score_hex}"><b>{summary.health_score} / 100</b></font>',
+                    b.normal_style,
+                ),
+                "Profit Margin",
+                Paragraph(
+                    f'<font color="#{profit_hex}"><b>{summary.profit_margin_percent:.2f}%</b></font>',
+                    b.normal_style,
+                ),
+            ),
+        ],
+        heading="PROJECT & HEALTH SUMMARY",
+    )
+
+    # 2. EXECUTIVE FINANCIAL OVERVIEW
+    b.add_section_table(
+        "EXECUTIVE FINANCIAL OVERVIEW",
+        ["Financial Metric", "Amount / Value"],
+        [
+            ["Approved Project Budget", f"Rs. {summary.budget_amount:,.2f}"],
+            ["Total Revenue (Certified RA Bills)", f"Rs. {summary.total_revenue:,.2f}"],
+            ["Total Project Expenses", f"Rs. {summary.total_expenses:,.2f}"],
+            [
+                "Net Profit / (Loss)",
+                Paragraph(
+                    f'<font color="#{profit_hex}"><b>Rs. {summary.net_profit:,.2f}</b></font>',
+                    val_right_bold,
+                ),
+            ],
+            [
+                "Profit Margin",
+                Paragraph(
+                    f'<font color="#{profit_hex}"><b>{summary.profit_margin_percent:.2f}%</b></font>',
+                    val_right_bold,
+                ),
+            ],
+            [
+                "Budget Utilization",
+                Paragraph(
+                    f'<font color="#{util_hex}"><b>{summary.budget_utilization_percent:.2f}%</b></font>',
+                    val_right_bold,
+                ),
+            ],
+            [
+                "Overall Health Rating",
+                Paragraph(
+                    f'<font color="#{status_hex}"><b>{summary.health_score} / 100 ({esc(summary.financial_health_status)})</b></font>',
+                    val_right_bold,
+                ),
+            ],
+        ],
+        col_widths=[w * 0.65, w * 0.35],
+        col_alignments=["LEFT", "RIGHT"],
+    )
+
+    # 3. CASHFLOW & PENDING PAYMENTS
+    b.add_section_table(
+        "CASHFLOW & PENDING PAYMENTS",
+        ["Cashflow Component", "Pending Bills", "Amount"],
+        [
+            [
+                "Client Receivables (Certified & Unpaid)",
+                str(pending.receivables.pending_bills_count),
+                f"Rs. {pending.receivables.total_receivable:,.2f}",
+            ],
+            [
+                "Vendor Payables (Unpaid Vendor Bills)",
+                str(pending.payables.pending_vendor_bills_count),
+                f"Rs. {pending.payables.vendor_payables:,.2f}",
+            ],
+        ],
+        col_widths=[w * 0.48, w * 0.20, w * 0.32],
+        col_alignments=["LEFT", "CENTER", "RIGHT"],
+        total_row=[
+            "Net Cashflow Position (Receivables - Payables)",
+            "-",
+            Paragraph(
+                f'<font color="#{cashflow_hex}"><b>Rs. {pending.net_cashflow_position:,.2f}</b></font>',
+                val_right_bold,
+            ),
+        ],
+    )
+
+    # 4. BILLING OVERVIEW
+    b.add_section_table(
+        "BILLING OVERVIEW",
+        ["Billing Metric", "Value"],
+        [
+            ["Total RA Bills Count", str(billing.ra_bills_count)],
+            ["Total Billed Amount", f"Rs. {billing.total_billed:,.2f}"],
+            ["Total Certified (Approved + Paid)", f"Rs. {billing.total_certified:,.2f}"],
+            ["Total Received from Client (Paid)", f"Rs. {billing.total_received:,.2f}"],
+        ],
+        col_widths=[w * 0.65, w * 0.35],
+        col_alignments=["LEFT", "RIGHT"],
+        total_row=["Pending from Client", f"Rs. {billing.total_pending_client:,.2f}"],
+    )
+
+    # 5. BILLING STATUS BREAKDOWN
+    status_rows = []
+    total_status_count = 0
+    total_status_amount = 0.0
+    for status_name, metric in billing.status_breakdown.items():
+        total_status_count += metric.count
+        total_status_amount += float(metric.amount or 0)
+        s_hex = _status_color_hex(status_name)
+        status_rows.append(
+            [
+                Paragraph(f'<font color="#{s_hex}"><b>{esc(status_name)}</b></font>', b.small_style),
+                str(metric.count),
+                f"Rs. {metric.amount:,.2f}",
+            ]
+        )
+    b.add_section_table(
+        "BILLING STATUS BREAKDOWN",
+        ["Bill Status", "Bill Count", "Total Amount"],
+        status_rows,
+        col_widths=[w * 0.45, w * 0.20, w * 0.35],
+        col_alignments=["LEFT", "CENTER", "RIGHT"],
+        total_row=["Total", str(total_status_count), f"Rs. {total_status_amount:,.2f}"],
+    )
+
+    # 6. EXPENSES OVERVIEW
+    b.add_section_table(
+        "EXPENSES OVERVIEW",
+        ["Expense Source", "Spend Amount"],
+        [
+            ["Vendor Bills Spend (Excl. Rejected)", f"Rs. {expenses.vendor_bills_spend:,.2f}"],
+            ["Direct Site Expenses Spend", f"Rs. {expenses.direct_expenses_spend:,.2f}"],
+        ],
+        col_widths=[w * 0.65, w * 0.35],
+        col_alignments=["LEFT", "RIGHT"],
+        total_row=["Total Project Expenses", f"Rs. {expenses.total_expenses:,.2f}"],
+    )
+
+    # 7. DIRECT EXPENSES BY CATEGORY
+    cat_rows = [
+        [esc(c.category), f"Rs. {c.amount:,.2f}", f"{c.percentage:.2f}%"]
+        for c in expenses.by_category
+    ]
+    cat_total = (
+        [
+            "Total Direct Expenses",
+            f"Rs. {expenses.direct_expenses_spend:,.2f}",
+            f"{sum(c.percentage for c in expenses.by_category):.2f}%",
+        ]
+        if cat_rows
+        else None
+    )
+    b.add_section_table(
+        "DIRECT EXPENSES BY CATEGORY",
+        ["Category", "Amount", "% Share"],
+        cat_rows,
+        col_widths=[w * 0.48, w * 0.32, w * 0.20],
+        col_alignments=["LEFT", "RIGHT", "RIGHT"],
+        empty_text="No direct expenses recorded for the selected period.",
+        total_row=cat_total,
+    )
+
+    # 8. RECENT RA BILLS
+    recent_b_rows = [
+        [
+            esc(bill.bill_number, 30),
+            esc(bill.work_description, 120),
+            esc(bill.bill_date, 20),
+            f"Rs. {bill.total_amount:,.2f}",
+            Paragraph(
+                f'<font color="#{_status_color_hex(bill.status)}"><b>{esc(bill.status, 20)}</b></font>',
+                b._get_aligned_style(b.small_style, "CENTER"),
+            ),
+        ]
+        for bill in billing.recent_bills
+    ]
+    b.add_section_table(
+        "RECENT RA BILLS",
+        ["Bill #", "Work Description", "Bill Date", "Amount", "Status"],
+        recent_b_rows,
+        col_widths=[w * 0.14, w * 0.36, w * 0.14, w * 0.22, w * 0.14],
+        col_alignments=["LEFT", "LEFT", "CENTER", "RIGHT", "CENTER"],
+        empty_text="No RA bills found for the selected period.",
+    )
+
+    # 9. RECENT DIRECT EXPENSES
+    recent_e_rows = [
+        [
+            esc(exp.category, 40),
+            esc(exp.description, 120),
+            esc(exp.expense_date, 20),
+            esc(exp.payment_mode, 25),
+            f"Rs. {exp.amount:,.2f}",
+        ]
+        for exp in expenses.recent_expenses
+    ]
+    b.add_section_table(
+        "RECENT DIRECT EXPENSES",
+        ["Category", "Description", "Date", "Mode", "Amount"],
+        recent_e_rows,
+        col_widths=[w * 0.18, w * 0.32, w * 0.14, w * 0.14, w * 0.22],
+        col_alignments=["LEFT", "LEFT", "CENTER", "CENTER", "RIGHT"],
+        empty_text="No direct expenses found for the selected period.",
+    )
+
+    return b.build()
+
+
 @router.get(
     "/project-financial-health",
     response_model=ProjectFinancialHealthReportDTO,
@@ -976,95 +1520,19 @@ async def project_financial_health_report(
         return report_dto
 
     if fmt == "pdf":
-        b = PdfReportBuilder(
-            title="PROJECT FINANCIAL HEALTH REPORT",
-            subtitle=f"Project: {report_dto.summary.project_name} (ID: {project_id})",
-        )
-        b.add_info_table(
-            [
-                (
-                    "Project Name", report_dto.summary.project_name,
-                    "Project ID", str(report_dto.summary.project_id),
-                ),
-                (
-                    "Budget Amount", f"Rs. {report_dto.summary.budget_amount:,.2f}",
-                    "Financial Status", report_dto.summary.financial_health_status,
-                ),
-                (
-                    "Health Score", f"{report_dto.summary.health_score} / 100",
-                    "Profit Margin", f"{report_dto.summary.profit_margin_percent:.2f}%",
-                ),
-            ],
-            heading="PROJECT & HEALTH SUMMARY",
-        )
-        b.add_section_table(
-            "Financial Overview",
-            ["Metric", "Amount"],
-            [
-                ["Budget Amount", f"Rs. {report_dto.summary.budget_amount:,.2f}"],
-                ["Total Revenue (Certified)", f"Rs. {report_dto.summary.total_revenue:,.2f}"],
-                ["Total Expenses", f"Rs. {report_dto.summary.total_expenses:,.2f}"],
-                ["Net Profit", f"Rs. {report_dto.summary.net_profit:,.2f}"],
-                ["Profit Margin", f"{report_dto.summary.profit_margin_percent:.2f}%"],
-                ["Budget Utilization", f"{report_dto.summary.budget_utilization_percent:.2f}%"],
-                ["Health Score", f"{report_dto.summary.health_score} / 100 ({report_dto.summary.financial_health_status})"],
-            ],
-        )
-        b.add_section_table(
-            "Billing Overview",
-            ["Metric", "Value"],
-            [
-                ["Total Billed", f"Rs. {report_dto.billing_overview.total_billed:,.2f}"],
-                ["Total Certified", f"Rs. {report_dto.billing_overview.total_certified:,.2f}"],
-                ["Total Received", f"Rs. {report_dto.billing_overview.total_received:,.2f}"],
-                ["Pending from Client", f"Rs. {report_dto.billing_overview.total_pending_client:,.2f}"],
-                ["Total RA Bills", str(report_dto.billing_overview.ra_bills_count)],
-            ],
-        )
-        status_rows = [
-            [status_name, str(metric.count), f"Rs. {metric.amount:,.2f}"]
-            for status_name, metric in report_dto.billing_overview.status_breakdown.items()
-        ]
-        b.add_section_table("Billing Status Breakdown", ["Status", "Count", "Amount"], status_rows)
-
-        b.add_section_table(
-            "Expenses Overview",
-            ["Source", "Spend Amount"],
-            [
-                ["Vendor Bills Spend", f"Rs. {report_dto.expenses_overview.vendor_bills_spend:,.2f}"],
-                ["Direct Expenses Spend", f"Rs. {report_dto.expenses_overview.direct_expenses_spend:,.2f}"],
-                ["Total Expenses", f"Rs. {report_dto.expenses_overview.total_expenses:,.2f}"],
-            ],
-        )
-        cat_rows = [
-            [c.category, f"Rs. {c.amount:,.2f}", f"{c.percentage:.2f}%"]
-            for c in report_dto.expenses_overview.by_category
-        ]
-        b.add_section_table("Direct Expenses by Category", ["Category", "Amount", "% Share"], cat_rows)
-
-        b.add_section_table(
-            "Pending Payments & Cashflow",
-            ["Metric", "Bills Count", "Amount"],
-            [
-                ["Client Receivables", str(report_dto.pending_payments.receivables.pending_bills_count), f"Rs. {report_dto.pending_payments.receivables.total_receivable:,.2f}"],
-                ["Vendor Payables", str(report_dto.pending_payments.payables.pending_vendor_bills_count), f"Rs. {report_dto.pending_payments.payables.vendor_payables:,.2f}"],
-                ["Net Cashflow Position", "-", f"Rs. {report_dto.pending_payments.net_cashflow_position:,.2f}"],
-            ],
+        company_name, logo_path = await _resolve_company_branding(
+            db, getattr(project, "company_id", None)
         )
 
-        recent_b_rows = [
-            [b.bill_number, b.work_description[:30], b.bill_date, f"Rs. {b.total_amount:,.2f}", b.status]
-            for b in report_dto.billing_overview.recent_bills
-        ]
-        b.add_section_table("Recent RA Bills", ["Bill #", "Description", "Date", "Amount", "Status"], recent_b_rows)
-
-        recent_e_rows = [
-            [e.category, e.description[:30], e.expense_date, e.payment_mode, f"Rs. {e.amount:,.2f}"]
-            for e in report_dto.expenses_overview.recent_expenses
-        ]
-        b.add_section_table("Recent Direct Expenses", ["Category", "Description", "Date", "Mode", "Amount"], recent_e_rows)
-
-        stream = b.build()
+        stream = await run_in_threadpool(
+            _build_financial_health_pdf,
+            report_dto,
+            getattr(project, "business_id", None),
+            date_from,
+            date_to,
+            company_name,
+            logo_path,
+        )
         return StreamingResponse(
             stream,
             media_type="application/pdf",
@@ -3604,115 +4072,166 @@ async def audit_pdf(
 # =========================================================
 
 
+async def _get_accessible_project_ids(
+    db: AsyncSession, current_user: User
+) -> list[int]:
+    """Resolve accessible project IDs for the current user within tenant scope."""
+    is_super_admin = getattr(current_user, "is_super_admin", False) is True
+    role_str = str(current_user.role or "").strip().lower()
+
+    if (
+        is_super_admin
+        or role_str.startswith("admin")
+        or role_str.startswith("accountant")
+        or current_user.role in [UserRole.ADMIN.value, UserRole.ACCOUNTANT.value]
+    ):
+        proj_q = select(m.Project.id)
+        if not is_super_admin and current_user.company_id is not None:
+            proj_q = proj_q.where(m.Project.company_id == current_user.company_id)
+        return list((await db.execute(proj_q)).scalars().all())
+
+    member_q = (
+        select(m.ProjectMember.project_id)
+        .join(m.Project, m.Project.id == m.ProjectMember.project_id)
+        .where(m.ProjectMember.user_id == current_user.id)
+    )
+    if current_user.company_id is not None:
+        member_q = member_q.where(m.Project.company_id == current_user.company_id)
+    ids = set((await db.execute(member_q)).scalars().all())
+
+    if current_user.role == UserRole.CLIENT.value:
+        from app.models.quotation import QuotationMaster
+
+        client_q = (
+            select(QuotationMaster.project_id)
+            .join(m.Project, m.Project.id == QuotationMaster.project_id)
+            .where(QuotationMaster.client_user_id == current_user.id)
+        )
+        if current_user.company_id is not None:
+            client_q = client_q.where(m.Project.company_id == current_user.company_id)
+        ids.update((await db.execute(client_q)).scalars().all())
+
+    if current_user.role == UserRole.LABOUR.value:
+        from app.models.labour import Labour, LabourProject
+
+        labour_q = (
+            select(LabourProject.project_id)
+            .join(Labour, Labour.id == LabourProject.labour_id)
+            .join(m.Project, m.Project.id == LabourProject.project_id)
+            .where(Labour.user_id == current_user.id)
+        )
+        if current_user.company_id is not None:
+            labour_q = labour_q.where(m.Project.company_id == current_user.company_id)
+        ids.update((await db.execute(labour_q)).scalars().all())
+
+    return sorted(ids)
+
+
 @router.get("/project")
 async def project_report(
-    type: str,
-    project_id: Optional[int] = None,
-    report_date: date | None = None,
-    start_date: date | None = None,
-    end_date: date | None = None,
-    month: int | None = None,
-    year: int | None = None,
-    quarter: int | None = None,
+    type: str = Query(..., description="Report type: daily, weekly, monthly, or quarterly"),
+    project_id: Optional[int] = Query(None, description="Optional Project ID"),
+    report_date: date | None = Query(None, description="Required for type=daily (YYYY-MM-DD)"),
+    start_date: date | None = Query(None, description="Required for type=weekly (YYYY-MM-DD)"),
+    end_date: date | None = Query(None, description="Required for type=weekly (YYYY-MM-DD)"),
+    month: int | None = Query(None, description="Required for type=monthly (1-12)"),
+    year: int | None = Query(None, description="Required for type=monthly or quarterly (e.g. 2026)"),
+    quarter: int | None = Query(None, description="Required for type=quarterly (1-4)"),
     current_user: User = Depends(require_roles(REPORT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session),
 ):
-    project_ids = []
-    if project_id is not None:
-        await assert_project_access(
-            db, project_id=project_id, current_user=current_user
-        )
-        project_ids = [project_id]
-    else:
-        # Get all accessible projects
-        if current_user.role in [
-            UserRole.ADMIN.value,
-            UserRole.OWNER.value,
-            UserRole.ACCOUNTANT.value,
-        ]:
-            res = await db.execute(select(m.Project.id))
-        else:
-            res = await db.execute(
-                select(m.Project.id).where(
-                    m.Project.id.in_(
-                        select(m.ProjectAssignment.project_id).where(
-                            m.ProjectAssignment.user_id == current_user.id
-                        )
-                    )
-                )
-            )
-        project_ids = res.scalars().all()
-        if not project_ids:
-            raise HTTPException(status_code=403, detail="No accessible projects found")
-
     # =====================================================
     # VALIDATION
     # =====================================================
-
-    if type not in ["daily", "weekly", "monthly", "quarterly"]:
-        raise HTTPException(status_code=400, detail="Invalid report type")
-
-    if type == "daily" and not report_date:
+    report_type = (type or "").strip().lower()
+    if report_type not in ["daily", "weekly", "monthly", "quarterly"]:
         raise HTTPException(
-            status_code=400, detail="report_date is required for daily report"
+            status_code=400,
+            detail="Invalid report type. Supported: daily, weekly, monthly, quarterly",
         )
 
-    if type == "weekly" and (not start_date or not end_date):
-        raise HTTPException(
-            status_code=400, detail="start_date and end_date required for weekly report"
-        )
+    if report_type == "daily":
+        if not report_date:
+            raise HTTPException(
+                status_code=400, detail="report_date is required for daily report"
+            )
+        start_date = report_date
+        end_date = report_date
 
-    if type == "monthly":
-        if not month or not year:
+    elif report_type == "weekly":
+        if not start_date or not end_date:
+            raise HTTPException(
+                status_code=400, detail="start_date and end_date required for weekly report"
+            )
+        if start_date > end_date:
+            raise HTTPException(
+                status_code=400, detail="start_date cannot be after end_date"
+            )
+
+    elif report_type == "monthly":
+        if month is None or year is None:
             raise HTTPException(
                 status_code=400, detail="month and year required for monthly report"
             )
-
+        if month < 1 or month > 12:
+            raise HTTPException(
+                status_code=400, detail="month must be between 1 and 12"
+            )
+        if year < 1 or year > 9999:
+            raise HTTPException(
+                status_code=400, detail="year must be between 1 and 9999"
+            )
         start_date = date(year, month, 1)
         end_date = date(year, month, monthrange(year, month)[1])
 
-    # =====================================================
-    # QUARTERLY
-    # =====================================================
-
-    if type == "quarterly":
-
-        if not quarter or not year:
+    elif report_type == "quarterly":
+        if quarter is None or year is None:
             raise HTTPException(
                 status_code=400, detail="quarter and year required for quarterly report"
             )
-
         if quarter not in [1, 2, 3, 4]:
             raise HTTPException(
                 status_code=400, detail="quarter must be between 1 and 4"
             )
-
+        if year < 1 or year > 9999:
+            raise HTTPException(
+                status_code=400, detail="year must be between 1 and 9999"
+            )
         quarter_map = {
             1: (1, 3),
             2: (4, 6),
             3: (7, 9),
             4: (10, 12),
         }
-
         start_month, end_month = quarter_map[quarter]
-
         start_date = date(year, start_month, 1)
-
         end_date = date(year, end_month, monthrange(year, end_month)[1])
 
-    if type == "daily":
-        start_date = report_date
-        end_date = report_date
-
     # =====================================================
-    # PROJECT
+    # PROJECT ACCESS
     # =====================================================
-
     if project_id is not None:
+        await assert_project_access(
+            db, project_id=project_id, current_user=current_user
+        )
         project = await db.scalar(select(m.Project).where(m.Project.id == project_id))
-        project_data = {"id": project.id, "project_name": project.project_name}
+        if not project:
+            raise NotFoundError("Project not found")
+        project_ids = [project_id]
+        project_data = {
+            "id": project.id,
+            "project_name": project.project_name,
+            "company_id": project.company_id,
+        }
     else:
-        project_data = {"id": None, "project_name": "All Authorized Projects"}
+        project_ids = await _get_accessible_project_ids(db, current_user)
+        if not project_ids:
+            raise HTTPException(status_code=403, detail="No accessible projects found")
+        project_data = {
+            "id": None,
+            "project_name": "All Authorized Projects",
+            "company_id": current_user.company_id,
+        }
 
     # =====================================================
     # TASK SUMMARY
@@ -3778,18 +4297,16 @@ async def project_report(
     # DSR
     # =====================================================
 
-    dsr_list = []
-    if project_id is not None:
-        dsr_result = await db.execute(
-            select(m.DailySiteReport)
-            .where(
-                m.DailySiteReport.project_id == project_id,
-                m.DailySiteReport.report_date >= start_date,
-                m.DailySiteReport.report_date <= end_date,
-            )
-            .order_by(m.DailySiteReport.report_date.desc())
+    dsr_result = await db.execute(
+        select(m.DailySiteReport)
+        .where(
+            m.DailySiteReport.project_id.in_(project_ids),
+            m.DailySiteReport.report_date >= start_date,
+            m.DailySiteReport.report_date <= end_date,
         )
-        dsr_list = dsr_result.scalars().all()
+        .order_by(m.DailySiteReport.report_date.desc())
+    )
+    dsr_list = dsr_result.scalars().all()
 
     # =====================================================
     # RESPONSE
@@ -3797,8 +4314,8 @@ async def project_report(
 
     return {
         "project": project_data,
-        "report_type": type,
-        "quarter": f"Q{quarter}" if type == "quarterly" else None,
+        "report_type": report_type,
+        "quarter": f"Q{quarter}" if report_type == "quarterly" else None,
         "date_range": {
             "start_date": start_date,
             "end_date": end_date,
@@ -3818,7 +4335,7 @@ async def project_report(
             {
                 "date": r.report_date,
                 "work_done": r.work_done,
-                "weather": r.weather,
+                "weather": getattr(r.weather, "value", r.weather),
                 "remarks": r.remarks,
             }
             for r in dsr_list
@@ -3832,16 +4349,84 @@ async def project_report(
 # =========================================================
 
 
-@router.get("/project/export/pdf")
+def _build_unified_project_pdf(
+    response: dict,
+    company_name: Optional[str] = None,
+    logo_path: Optional[str] = None,
+):
+    report_type = response["report_type"]
+    proj_name = response["project"]["project_name"]
+    start_d = response["date_range"]["start_date"]
+    end_d = response["date_range"]["end_date"]
+    period_str = str(start_d) if start_d == end_d else f"{start_d} to {end_d}"
+
+    b = PdfReportBuilder(
+        f"{report_type.title()} Project Report",
+        subtitle=f"Project: {_escape_pdf_text(proj_name)} | Period: {period_str}",
+        company_name=company_name,
+        logo_path=logo_path,
+    )
+    w = b.usable_width
+
+    b.add_info_table(
+        [
+            (
+                "Project",
+                proj_name,
+                "Report Type",
+                f"{report_type.title()}"
+                + (f" ({response['quarter']})" if response.get("quarter") else ""),
+            ),
+            (
+                "Period",
+                period_str,
+                "Generated On",
+                str(date.today()),
+            ),
+        ]
+    )
+    b.add_summary_box(
+        "SUMMARY",
+        [
+            f"<b>Overall Progress:</b> {response['summary']['overall_progress']}%",
+            f"<b>Tasks:</b> {response['summary']['completed_tasks']} / {response['summary']['total_tasks']} completed | <b>Open Issues:</b> {response['summary']['open_issues']}",
+            f"<b>Financials:</b> Invoiced Rs. {response['financials']['total_invoice']:,.2f} | Expenses Rs. {response['financials']['total_expense']:,.2f} | Profit Rs. {response['financials']['profit']:,.2f}",
+        ],
+    )
+
+    headers = ["Date", "Work Done", "Weather"]
+    rows = [
+        [
+            str(r["date"]),
+            _escape_pdf_text(r["work_done"]),
+            _escape_pdf_text(r.get("weather")),
+        ]
+        for r in response["daily_reports"]
+    ]
+    b.add_section_table(
+        "DAILY WORK LOGS",
+        headers,
+        rows,
+        col_widths=[w * 0.16, w * 0.68, w * 0.16],
+        col_alignments=["CENTER", "LEFT", "CENTER"],
+        empty_text="No daily work logs found for the selected period.",
+    )
+    return b.build()
+
+
+@router.get(
+    "/project/export/pdf",
+    responses={200: {"content": {"application/pdf": {}}}},
+)
 async def export_project_report_pdf(
-    type: str,
-    project_id: Optional[int] = None,
-    report_date: date | None = None,
-    start_date: date | None = None,
-    end_date: date | None = None,
-    month: int | None = None,
-    year: int | None = None,
-    quarter: int | None = None,
+    type: str = Query(..., description="Report type: daily, weekly, monthly, or quarterly"),
+    project_id: Optional[int] = Query(None, description="Optional Project ID"),
+    report_date: date | None = Query(None, description="Required for type=daily (YYYY-MM-DD)"),
+    start_date: date | None = Query(None, description="Required for type=weekly (YYYY-MM-DD)"),
+    end_date: date | None = Query(None, description="Required for type=weekly (YYYY-MM-DD)"),
+    month: int | None = Query(None, description="Required for type=monthly (1-12)"),
+    year: int | None = Query(None, description="Required for type=monthly or quarterly (e.g. 2026)"),
+    quarter: int | None = Query(None, description="Required for type=quarterly (1-4)"),
     current_user: User = Depends(require_roles(REPORT_READ_ROLES)),
     db: AsyncSession = Depends(get_db_session),
 ):
@@ -3858,39 +4443,22 @@ async def export_project_report_pdf(
         db=db,
     )
 
-    b = PdfReportBuilder(f"{type.title()} Project Report")
-    b.add_info_table(
-        [
-            (
-                "Project",
-                response["project"]["project_name"],
-                "Report Type",
-                type.title(),
-            )
-        ]
-    )
-    b.add_summary_box(
-        "SUMMARY",
-        [
-            f"<b>Progress:</b> {response['summary']['overall_progress']}%",
-            f"Completed Tasks: {response['summary']['completed_tasks']}",
-            f"Open Issues: {response['summary']['open_issues']}",
-        ],
+    company_id = response["project"].get("company_id") or current_user.company_id
+    company_name, logo_path = await _resolve_company_branding(db, company_id)
+
+    stream = await run_in_threadpool(
+        _build_unified_project_pdf,
+        response,
+        company_name,
+        logo_path,
     )
 
-    headers = ["Date", "Work Done"]
-    rows = [[str(r["date"]), _escape_pdf_text(r["work_done"])] for r in response["daily_reports"]]
-    b.add_section_table(
-        "DAILY WORK LOGS", headers, rows, empty_text="No data available"
-    )
-
-    stream = b.build()
-
+    report_type = response["report_type"]
     return StreamingResponse(
         stream,
         media_type="application/pdf",
         headers={
-            "Content-Disposition": f"attachment; filename={type}_project_report.pdf"
+            "Content-Disposition": f"attachment; filename={report_type}_project_report.pdf"
         },
     )
 
