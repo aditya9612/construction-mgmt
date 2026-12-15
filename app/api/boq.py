@@ -17,6 +17,7 @@ from app.cache.redis import (
     cache_set_json,
     get_cache_version,
 )
+from app.core.enums import TaskStatus
 from app.core.dependencies import (
     get_current_active_user,
     get_request_redis,
@@ -2146,7 +2147,7 @@ async def generate_tasks_from_boq(
         title=boq.item_name,
         description=boq.description,
         priority=1,
-        status="PLANNED",
+        status=TaskStatus.PLANNED,
         created_by_user_id=current_user.id,
         completion_percentage=0,
     )

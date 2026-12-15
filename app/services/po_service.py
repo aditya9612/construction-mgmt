@@ -633,12 +633,37 @@ async def create_bulk_purchase_orders(
     return created_pos
 
 
+async def apply_purchase_order_approval(
+    db: AsyncSession,
+    *,
+    po: PurchaseOrder,
+    user_id: int,
+) -> None:
+    """Apply PO approval metadata and notify company stakeholders within the active transaction."""
+    po.status = "APPROVED"
+    po.approved_by_id = user_id
+    po.approved_at = datetime.utcnow()
+
+    await notify_company_stakeholders(
+        db=db,
+        company_id=po.company_id,
+        project_id=po.project_id,
+        actor_id=user_id,
+        title=f"Purchase Order Approved: {po.po_number}",
+        message=f"PO {po.po_number} has been approved by User #{user_id}.",
+        type="success",
+        link=f"/procurement/po/{po.id}",
+    )
+
+
 async def approve_purchase_order(
     db: AsyncSession,
     po_id: int,
     user_id: int,
 ) -> PurchaseOrder:
     """Approves a created Purchase Order."""
+    from app.models.approval import Approval
+
     stmt = (
         select(PurchaseOrder)
         .options(selectinload(PurchaseOrder.items))
@@ -657,20 +682,20 @@ async def approve_purchase_order(
     if po.status not in ("CREATED", "PENDING"):
         raise AppError(status_code=400, message=f"Cannot approve Purchase Order in '{po.status}' status")
 
-    po.status = "APPROVED"
-    po.approved_by_id = user_id
-    po.approved_at = datetime.utcnow()
+    await apply_purchase_order_approval(db, po=po, user_id=user_id)
 
-    await notify_company_stakeholders(
-        db=db,
-        company_id=po.company_id,
-        project_id=po.project_id,
-        actor_id=user_id,
-        title=f"Purchase Order Approved: {po.po_number}",
-        message=f"PO {po.po_number} has been approved by User #{user_id}.",
-        type="success",
-        link=f"/procurement/po/{po.id}",
-    )
+    pending_approvals = (
+        await db.scalars(
+            select(Approval).where(
+                func.lower(Approval.entity_type) == "purchase_order",
+                Approval.entity_id == po.id,
+                Approval.status == "Pending",
+            )
+        )
+    ).all()
+    for appr in pending_approvals:
+        appr.status = "Approved"
+        appr.approved_by = user_id
 
     await db.commit()
     await db.refresh(po)
