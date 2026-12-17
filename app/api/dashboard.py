@@ -3562,11 +3562,17 @@ async def get_labour_payments(
     month: Optional[int] = None,
     year: Optional[int] = None,
     time_filter: Optional[str] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
     page: int = 1,
     page_size: int = 10,
     current_user: User = Depends(d.get_current_active_user),
     db: AsyncSession = Depends(get_db_session),
 ):
+    _validate_payroll_date_filters(
+        month=month, year=year, start_date=start_date, end_date=end_date
+    )
+
     labour_res = await db.execute(
         select(Labour).where(Labour.user_id == current_user.id)
     )
@@ -3589,7 +3595,9 @@ async def get_labour_payments(
         LabourPayroll.status != PayrollStatus.DRAFT,
     )
 
-    metrics_stmt = apply_payroll_time_filter(metrics_stmt, time_filter, month, year)
+    metrics_stmt = apply_payroll_time_filter(
+        metrics_stmt, time_filter, month, year, start_date, end_date
+    )
 
     metrics_res = await db.execute(metrics_stmt)
     metrics_row = metrics_res.first()
@@ -3613,13 +3621,17 @@ async def get_labour_payments(
             LabourPayroll.status != PayrollStatus.DRAFT,
         )
     )
-    records_stmt = apply_payroll_time_filter(records_stmt, time_filter, month, year)
+    records_stmt = apply_payroll_time_filter(
+        records_stmt, time_filter, month, year, start_date, end_date
+    )
 
     count_stmt = select(func.count(LabourPayroll.id)).where(
         LabourPayroll.labour_id == labour.id,
         LabourPayroll.status != PayrollStatus.DRAFT,
     )
-    count_stmt = apply_payroll_time_filter(count_stmt, time_filter, month, year)
+    count_stmt = apply_payroll_time_filter(
+        count_stmt, time_filter, month, year, start_date, end_date
+    )
 
     count_res = await db.execute(count_stmt)
     total_records = count_res.scalar() or 0
@@ -3694,29 +3706,78 @@ async def get_labour_payments(
 from sqlalchemy import extract
 
 
-def apply_payroll_time_filter(query, time_filter=None, month=None, year=None):
-    today = get_naive_local_now().date()
-
-    if time_filter == "today":
-        query = query.where(LabourPayroll.payroll_date == today)
-
-    elif time_filter == "this_week":
-        start = today - timedelta(days=today.weekday())
-        query = query.where(LabourPayroll.payroll_date >= start)
-
-    elif time_filter == "this_month":
-        query = query.where(
-            extract("month", LabourPayroll.payroll_date) == today.month,
-            extract("year", LabourPayroll.payroll_date) == today.year,
+def _validate_payroll_date_filters(
+    *,
+    month: Optional[int],
+    year: Optional[int],
+    start_date: Optional[date],
+    end_date: Optional[date],
+) -> None:
+    if month is not None and not (1 <= month <= 12):
+        raise HTTPException(status_code=400, detail="month must be between 1 and 12")
+    if year is not None and not (1900 <= year <= 2100):
+        raise HTTPException(status_code=400, detail="Invalid year")
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(
+            status_code=400, detail="start_date cannot be greater than end_date"
         )
 
-    elif time_filter == "this_year":
-        query = query.where(extract("year", LabourPayroll.payroll_date) == today.year)
 
-    elif month and year:
+def apply_payroll_time_filter(
+    query,
+    time_filter=None,
+    month=None,
+    year=None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+):
+    today = get_naive_local_now().date()
+    tf = (
+        time_filter.strip().lower()
+        if isinstance(time_filter, str) and time_filter.strip()
+        else None
+    )
+
+    if tf == "today":
+        start_dt = datetime.combine(today, datetime.min.time())
+        end_dt = start_dt + timedelta(days=1)
         query = query.where(
-            extract("month", LabourPayroll.payroll_date) == month,
-            extract("year", LabourPayroll.payroll_date) == year,
+            LabourPayroll.created_at >= start_dt,
+            LabourPayroll.created_at < end_dt,
+        )
+
+    elif tf == "this_week":
+        week_start = today - timedelta(days=today.weekday())
+        start_dt = datetime.combine(week_start, datetime.min.time())
+        end_dt = datetime.combine(today + timedelta(days=1), datetime.min.time())
+        query = query.where(
+            LabourPayroll.created_at >= start_dt,
+            LabourPayroll.created_at < end_dt,
+        )
+
+    elif tf == "this_month":
+        query = query.where(
+            LabourPayroll.month == today.month,
+            LabourPayroll.year == today.year,
+        )
+
+    elif tf == "this_year":
+        query = query.where(LabourPayroll.year == today.year)
+
+    if month is not None:
+        query = query.where(LabourPayroll.month == month)
+    if year is not None:
+        query = query.where(LabourPayroll.year == year)
+
+    if start_date is not None:
+        query = query.where(
+            LabourPayroll.created_at
+            >= datetime.combine(start_date, datetime.min.time())
+        )
+    if end_date is not None:
+        query = query.where(
+            LabourPayroll.created_at
+            < datetime.combine(end_date + timedelta(days=1), datetime.min.time())
         )
 
     return query
@@ -3727,11 +3788,17 @@ async def export_labour_payments(
     month: Optional[int] = None,
     year: Optional[int] = None,
     time_filter: Optional[str] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
     export_format: str = Query("csv", description="csv or pdf"),
     current_user: User = Depends(d.get_current_active_user),
     db: AsyncSession = Depends(get_db_session),
 ):
     from sqlalchemy.orm import selectinload
+
+    _validate_payroll_date_filters(
+        month=month, year=year, start_date=start_date, end_date=end_date
+    )
 
     labour_res = await db.execute(
         select(Labour)
@@ -3751,7 +3818,9 @@ async def export_labour_payments(
             LabourPayroll.status != PayrollStatus.DRAFT,
         )
     )
-    records_stmt = apply_payroll_time_filter(records_stmt, time_filter, month, year)
+    records_stmt = apply_payroll_time_filter(
+        records_stmt, time_filter, month, year, start_date, end_date
+    )
     records_stmt = records_stmt.order_by(desc(LabourPayroll.created_at))
     records_res = await db.execute(records_stmt)
     records = records_res.all()

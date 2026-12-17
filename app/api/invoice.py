@@ -1,6 +1,6 @@
 import csv
 from datetime import date, datetime, time
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 import io
 from io import BytesIO
 from typing import Optional
@@ -146,6 +146,32 @@ async def _get_invoice_or_404(
 # ------------------ 1. CREATE MANUAL INVOICE ------------------
 
 
+def _calculate_invoice_amounts(
+    amount: Decimal,
+    gst_percent: Decimal,
+    tax_percent: Decimal,
+) -> tuple[Decimal, Decimal, Decimal, Decimal]:
+    """Compute rounded GST (+), Tax/TDS (-), and positive net total for an invoice."""
+    if gst_percent < Decimal("0") or gst_percent > Decimal("100"):
+        raise ValidationError("GST percent must be between 0 and 100.")
+    if tax_percent < Decimal("0") or tax_percent > Decimal("100"):
+        raise ValidationError("Tax percent must be between 0 and 100.")
+
+    base_amount = amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    gst_amount = ((base_amount * gst_percent) / Decimal("100")).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    tax_amount = ((base_amount * tax_percent) / Decimal("100")).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    total_amount = (base_amount + gst_amount - tax_amount).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    if total_amount <= Decimal("0"):
+        raise ValidationError("Invoice total amount must be greater than zero.")
+    return base_amount, gst_amount, tax_amount, total_amount
+
+
 @router.post("", response_model=InvoiceOut, status_code=status.HTTP_201_CREATED)
 async def create_invoice(
     payload: CreateInvoice,
@@ -192,14 +218,14 @@ async def create_invoice(
     if duplicate_invoice:
         raise ValidationError("Similar invoice already exists.")
 
-    # GST Calculation
-    amount = Decimal(str(payload.amount))
+    # GST & Tax/TDS Calculation
     gst_percent = Decimal(str(payload.gst_percent or 0))
     tax_percent = Decimal(str(payload.tax_percent or 0))
-
-    gst_amount = (amount * gst_percent) / Decimal("100")
-    tax_amount = (amount * tax_percent) / Decimal("100")
-    total_amount = amount + gst_amount - tax_amount
+    amount, gst_amount, tax_amount, total_amount = _calculate_invoice_amounts(
+        Decimal(str(payload.amount)),
+        gst_percent,
+        tax_percent,
+    )
 
     invoice = Invoice(
         company_id=project.company_id or current_user.company_id,
@@ -513,21 +539,23 @@ async def update_invoice(
 
     obj, _ = await _get_invoice_or_404(db, invoice_id=id, current_user=current_user)
 
-    for k, v in payload.model_dump(exclude_unset=True).items():
+    update_data = payload.model_dump(exclude_unset=True)
+    for k, v in update_data.items():
         setattr(obj, k, v)
 
-    amount = Decimal(obj.amount or 0)
-    gst_percent = Decimal(obj.gst_percent or 0)
-    tax_percent = Decimal(obj.tax_percent or 0)
-
-    obj.gst_amount = (amount * gst_percent) / 100
-    obj.tax_amount = (amount * tax_percent) / 100
-    new_total = amount + obj.gst_amount + obj.tax_amount
-    if obj.paid_amount and new_total < obj.paid_amount:
-        raise ValidationError("Total amount cannot be less than paid amount")
-    obj.total_amount = new_total
-
-    obj.pending_amount = max(Decimal("0"), obj.total_amount - (obj.paid_amount or Decimal("0")))
+    if update_data.keys() & {"amount", "gst_percent", "tax_percent"}:
+        amount, obj.gst_amount, obj.tax_amount, new_total = _calculate_invoice_amounts(
+            Decimal(str(obj.amount or 0)),
+            Decimal(str(obj.gst_percent or 0)),
+            Decimal(str(obj.tax_percent or 0)),
+        )
+        obj.amount = amount
+        if obj.paid_amount and new_total < obj.paid_amount:
+            raise ValidationError("Total amount cannot be less than paid amount")
+        obj.total_amount = new_total
+        obj.pending_amount = max(
+            Decimal("0"), obj.total_amount - (obj.paid_amount or Decimal("0"))
+        )
 
     try:
         await db.commit()

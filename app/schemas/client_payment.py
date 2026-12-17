@@ -305,6 +305,12 @@ class ClientPaymentOut(ClientPaymentBase):
 
     payment_status: PaymentStatus
 
+    remarks: Optional[str] = None
+
+    client_remarks: Optional[str] = None
+
+    verifier_remarks: Optional[str] = None
+
     transaction_id: Optional[str] = None
 
     receipt_url: Optional[str] = None

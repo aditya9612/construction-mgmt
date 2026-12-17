@@ -497,7 +497,51 @@ async def export_accounts(
         headers={"Content-Disposition": "attachment; filename=chart_of_accounts.csv"},
     )
 
-@router.post("/accounts/import")
+
+@router.get(
+    "/accounts/import/template",
+    summary="Download Accounts Import CSV Template",
+    description="Download a ready-to-fill UTF-8 CSV template compatible with POST /api/v1/accountant/accounts/import.",
+)
+async def download_accounts_import_template(
+    current_user: User = Depends(require_roles(ACCOUNTANT_READ_ROLES)),
+):
+    import csv
+    import io
+    from fastapi.responses import StreamingResponse
+
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(["Account Code", "Account Name", "Type", "Parent Account"])
+    writer.writerows(
+        [
+            ["1010", "Petty Cash", "Asset", ""],
+            ["2010", "Vendor Payable", "Liability", ""],
+            ["4010", "Project Billing Income", "Income", ""],
+            ["5010", "Site Cement Expense", "Expense", ""],
+        ]
+    )
+    buffer.seek(0)
+    return StreamingResponse(
+        iter([buffer.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": "attachment; filename=accounts_import_template.csv"
+        },
+    )
+
+
+@router.post(
+    "/accounts/import",
+    summary="Import Accounts from CSV",
+    description=(
+        "Upload a UTF-8 `.csv` file with required headers: `Account Code`, `Account Name`, `Type` "
+        "(or `Name`, `Code`, `Type`) and optional `Parent Account` / `Parent ID`. "
+        "Allowed `Type` values: `Asset`, `Liability`, `Equity`, `Income` (`Revenue`), `Expense`. "
+        "Leave `Parent Account` blank for root accounts, or provide an existing parent account ID/name. "
+        "Use `GET /api/v1/accountant/accounts/import/template` to download a sample CSV template."
+    ),
+)
 async def import_accounts(
     file: UploadFile = File(...),
     current_user: User = Depends(require_roles(ACCOUNTANT_WRITE_ROLES)),

@@ -2660,6 +2660,9 @@ async def list_wages(
             items=[], meta=PaginationMeta(total=0, limit=limit, offset=offset)
         )
 
+    if start_date and end_date and start_date > end_date:
+        raise ValidationError("start_date cannot be greater than end_date")
+
     if project_id:
         try:
             await assert_project_access(
@@ -2698,19 +2701,13 @@ async def list_wages(
         query = query.where(LabourWageRecord.status == status)
         count_query = count_query.where(LabourWageRecord.status == status)
 
-    if start_date and end_date:
-        query = query.where(
-            and_(
-                LabourWageRecord.start_date <= end_date,
-                LabourWageRecord.end_date >= start_date,
-            )
-        )
-        count_query = count_query.where(
-            and_(
-                LabourWageRecord.start_date <= end_date,
-                LabourWageRecord.end_date >= start_date,
-            )
-        )
+    if start_date:
+        query = query.where(LabourWageRecord.end_date >= start_date)
+        count_query = count_query.where(LabourWageRecord.end_date >= start_date)
+
+    if end_date:
+        query = query.where(LabourWageRecord.start_date <= end_date)
+        count_query = count_query.where(LabourWageRecord.start_date <= end_date)
 
     query = query.order_by(LabourWageRecord.id.desc()).limit(limit).offset(offset)
 

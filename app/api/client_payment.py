@@ -2,6 +2,7 @@ import asyncio
 import logging
 import mimetypes
 import os
+import re
 import shutil
 import textwrap
 import uuid
@@ -662,12 +663,34 @@ async def send_notification(
         )
 
 
+_VERIFIER_REMARKS_RE = re.compile(
+    r"(?:^|\n)\[Verifier:\s*(.*?)\]\s*$",
+    flags=re.DOTALL,
+)
+
+
+def _split_payment_remarks(remarks: str | None) -> tuple[str | None, str | None]:
+    """Split combined payment.remarks into (client_remarks, verifier_remarks) without schema changes."""
+    if not remarks:
+        return None, None
+    match = _VERIFIER_REMARKS_RE.search(remarks)
+    if not match:
+        cleaned = remarks.strip()
+        return (cleaned or None), None
+    client_part = remarks[: match.start()].strip()
+    verifier_part = match.group(1).strip()
+    return (client_part or None), (verifier_part or None)
+
+
 def build_payment_response(
     payment: ClientPayment,
     invoice: Invoice | None = None,
 ) -> s.ClientPaymentOut:
     """Build standardized payment response."""
     response = s.ClientPaymentOut.model_validate(payment)
+    client_remarks, verifier_remarks = _split_payment_remarks(payment.remarks)
+    response.client_remarks = client_remarks
+    response.verifier_remarks = verifier_remarks
     response.user_name = payment.client_user.full_name if payment.client_user else None
     response.project_name = payment.project.project_name if payment.project else None
     invoice_obj = invoice if invoice is not None else payment.invoice
@@ -738,6 +761,7 @@ async def get_invoice_payment_summary(
                 "payments": [],
             }
 
+        client_remarks, verifier_remarks = _split_payment_remarks(p.remarks)
         summary[inv_id]["payments"].append(
             {
                 "payment_id": p.id,
@@ -747,6 +771,9 @@ async def get_invoice_payment_summary(
                 "status": p.payment_status.value,
                 "payment_date": p.payment_date.isoformat() if p.payment_date else None,
                 "verified_at": p.verified_at.isoformat() if p.verified_at else None,
+                "remarks": p.remarks,
+                "client_remarks": client_remarks,
+                "verifier_remarks": verifier_remarks,
             }
         )
 
@@ -808,6 +835,7 @@ async def get_payment_history(
 
     history = []
     for p in payments:
+        client_remarks, verifier_remarks = _split_payment_remarks(p.remarks)
         history.append(
             {
                 "id": p.id,
@@ -821,6 +849,8 @@ async def get_payment_history(
                 "payment_date": p.payment_date.isoformat() if p.payment_date else None,
                 "verified_at": p.verified_at.isoformat() if p.verified_at else None,
                 "remarks": p.remarks,
+                "client_remarks": client_remarks,
+                "verifier_remarks": verifier_remarks,
             }
         )
 
@@ -2260,6 +2290,8 @@ async def verify_client_payment(
             detail="Action must be 'approve' or 'reject'.",
         )
 
+    verifier_note = (payload.remarks or "").strip() or None
+
     try:
         invoice = None
         if payment.invoice_id:
@@ -2401,17 +2433,17 @@ async def verify_client_payment(
                     db=db,
                     user_id=payment.client_user_id,
                     title="Payment Rejected",
-                    message=f"Your payment {payment.payment_no} has been rejected. {payload.remarks or 'Please contact support.'}",
+                    message=f"Your payment {payment.payment_no} has been rejected. {verifier_note or 'Please contact support.'}",
                     notification_type="ALERT",
                 )
 
             log_action = "CLIENT_PAYMENT_REJECTED"
 
         # Append verifier remarks
-        if payload.remarks:
+        if verifier_note:
             existing_remarks = payment.remarks or ""
             payment.remarks = (
-                f"{existing_remarks}\n[Verifier: {payload.remarks}]".strip()
+                f"{existing_remarks}\n[Verifier: {verifier_note}]".strip()
             )
 
         db.add(
@@ -2423,7 +2455,7 @@ async def verify_client_payment(
                 details={
                     "payment_no": payment.payment_no,
                     "action": action,
-                    "remarks": payload.remarks,
+                    "remarks": verifier_note,
                 },
             )
         )

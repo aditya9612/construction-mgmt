@@ -1,7 +1,7 @@
 from enum import Enum
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing import Optional
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import date, datetime
 from app.core.enums import (
     InvoiceStatus,
@@ -27,9 +27,9 @@ class InvoiceBase(BaseModel):
 
     reference_id: Optional[int] = None
 
-    amount: float
-    gst_percent: float = 0
-    tax_percent: float = 0
+    amount: float = Field(..., gt=0)
+    gst_percent: float = Field(default=0, ge=0, le=100)
+    tax_percent: float = Field(default=0, ge=0, le=100)
 
     description: Optional[str] = None
 
@@ -39,9 +39,9 @@ class InvoiceCreate(InvoiceBase):
 
 
 class InvoiceUpdate(BaseModel):
-    amount: Optional[float] = None
-    gst_percent: Optional[float] = None
-    tax_percent: Optional[float] = None
+    amount: Optional[float] = Field(default=None, gt=0)
+    gst_percent: Optional[float] = Field(default=None, ge=0, le=100)
+    tax_percent: Optional[float] = Field(default=None, ge=0, le=100)
 
     source_type: Optional[InvoiceSourceType] = None
 
@@ -160,9 +160,9 @@ class CreateInvoice(BaseModel):
 
     amount: Decimal = Field(gt=0)
 
-    gst_percent: Decimal = Field(default=0)
+    gst_percent: Decimal = Field(default=0, ge=0, le=100)
 
-    tax_percent: Decimal = Field(default=0)
+    tax_percent: Decimal = Field(default=0, ge=0, le=100)
 
     description: Optional[str] = None
 
@@ -191,8 +191,13 @@ class CreateInvoice(BaseModel):
         if total_split > 0:
             amt = self.amount or Decimal('0.0')
             pct = self.gst_percent or Decimal('0.0')
-            expected_gst = round((amt * pct) / Decimal('100.0'), 2)
-            if round(total_split, 2) != expected_gst:
+            expected_gst = ((amt * pct) / Decimal('100')).quantize(
+                Decimal('0.01'), rounding=ROUND_HALF_UP
+            )
+            split_rounded = total_split.quantize(
+                Decimal('0.01'), rounding=ROUND_HALF_UP
+            )
+            if split_rounded != expected_gst:
                 raise ValueError(f'Total GST split {total_split} must reconcile exactly with calculated GST amount {expected_gst}')
         return self
 

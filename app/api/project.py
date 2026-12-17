@@ -8775,6 +8775,7 @@ async def work_progress_excel_report(
         ws.title = "Activities"
 
         headers = [
+            "Sr. No.",
             "Activity Name",
             "Planned Qty",
             "Completed Qty",
@@ -8806,61 +8807,63 @@ async def work_progress_excel_report(
             cell.font = header_font
             cell.alignment = Alignment(horizontal="center")
 
-        row = 2
-        for activity in activities:
+        for idx, activity in enumerate(activities, start=1):
+            row = idx + 1
             status_value = (
                 activity.status.value
                 if hasattr(activity.status, "value")
                 else str(activity.status or "")
             )
 
+            sr_cell = ws.cell(row=row, column=1)
+            sr_cell.value = idx
+            sr_cell.alignment = Alignment(horizontal="center")
+
             ws.cell(
                 row=row,
-                column=1,
+                column=2,
             ).value = (
                 activity.activity_name or ""
             )
 
             ws.cell(
                 row=row,
-                column=2,
+                column=3,
             ).value = float(activity.planned_quantity or 0)
 
             ws.cell(
                 row=row,
-                column=3,
+                column=4,
             ).value = float(activity.total_completed or 0)
 
             ws.cell(
                 row=row,
-                column=4,
+                column=5,
             ).value = float(activity.remaining_quantity or 0)
 
             ws.cell(
                 row=row,
-                column=5,
+                column=6,
             ).value = float(activity.completion_percentage or 0)
 
             ws.cell(
                 row=row,
-                column=6,
+                column=7,
             ).value = status_value
 
             ws.cell(
                 row=row,
-                column=7,
+                column=8,
             ).value = (
                 activity.start_date.strftime("%d-%m-%Y") if activity.start_date else ""
             )
 
             ws.cell(
                 row=row,
-                column=8,
+                column=9,
             ).value = (
                 activity.end_date.strftime("%d-%m-%Y") if activity.end_date else ""
             )
-
-            row += 1
 
         summary_sheet = wb.create_sheet(title="Summary")
         total_activities = len(activities)
@@ -8897,6 +8900,7 @@ async def work_progress_excel_report(
         delay_sheet = wb.create_sheet(title="Delayed Activities")
         delay_sheet.append(
             [
+                "Sr. No.",
                 "Activity",
                 "End Date",
                 "Completion %",
@@ -8904,6 +8908,7 @@ async def work_progress_excel_report(
             ]
         )
 
+        delayed_idx = 0
         for item in activities:
             status_value = (
                 item.status.value
@@ -8912,8 +8917,10 @@ async def work_progress_excel_report(
             )
 
             if status_value == WorkActivityStatus.DELAY.value:
+                delayed_idx += 1
                 delay_sheet.append(
                     [
+                        delayed_idx,
                         item.activity_name or "",
                         (item.end_date.strftime("%d-%m-%Y") if item.end_date else ""),
                         float(item.completion_percentage or 0),
