@@ -9400,6 +9400,26 @@ async def list_logs(
     )
 
 
+async def _assert_unique_checklist_name(
+    db: AsyncSession,
+    *,
+    project_id: int,
+    name: str,
+    exclude_id: Optional[int] = None,
+) -> None:
+    """Prevent duplicate checklist names (case/whitespace-insensitive) within a project."""
+    stmt = select(m.Checklist.id).where(
+        m.Checklist.project_id == project_id,
+        func.lower(func.trim(m.Checklist.name)) == name.strip().lower(),
+    )
+    if exclude_id is not None:
+        stmt = stmt.where(m.Checklist.id != exclude_id)
+    if await db.scalar(stmt):
+        raise HTTPException(
+            status_code=400, detail="Checklist already exists in this project"
+        )
+
+
 @checklist_router.post("")
 async def create_checklist(
     data: s.ChecklistCreate,
@@ -9413,6 +9433,10 @@ async def create_checklist(
         await assert_project_access(db, project_id=data.project_id, current_user=current_user)
     except Exception:
         raise HTTPException(status_code=404, detail="Project not found")
+
+    await _assert_unique_checklist_name(
+        db, project_id=data.project_id, name=data.name
+    )
 
     obj = m.Checklist(**data.dict())
     db.add(obj)
@@ -9452,7 +9476,26 @@ async def update_checklist(
     except Exception:
         raise HTTPException(status_code=404, detail="Checklist not found")
 
-    for key, value in data.dict(exclude_unset=True).items():
+    update_data = data.dict(exclude_unset=True)
+    target_project_id = update_data.get("project_id", checklist.project_id)
+    if "project_id" in update_data and target_project_id != checklist.project_id:
+        try:
+            await assert_project_access(
+                db, project_id=target_project_id, current_user=current_user
+            )
+        except Exception:
+            raise HTTPException(status_code=404, detail="Project not found")
+
+    target_name = update_data.get("name", checklist.name)
+    if ("name" in update_data or "project_id" in update_data) and target_name:
+        await _assert_unique_checklist_name(
+            db,
+            project_id=target_project_id,
+            name=target_name,
+            exclude_id=checklist.id,
+        )
+
+    for key, value in update_data.items():
         setattr(checklist, key, value)
 
     await db.commit()
@@ -9496,7 +9539,7 @@ async def add_item(
     existing = await db.scalar(
         select(m.ChecklistItem).where(
             m.ChecklistItem.checklist_id == data.checklist_id,
-            m.ChecklistItem.item == data.item,
+            func.lower(func.trim(m.ChecklistItem.item)) == data.item.strip().lower(),
         )
     )
     if existing:

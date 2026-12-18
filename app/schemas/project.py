@@ -1271,16 +1271,42 @@ class SafetyOut(SafetyCreate):
 # ===================== CHECKLIST =====================
 
 
+def _validate_checklist_text(
+    v: str,
+    *,
+    field_label: str,
+    min_len: int,
+    max_len: int,
+) -> str:
+    """Trim and enforce min/max character lengths matching checklist DB column limits."""
+    cleaned = v.strip()
+    if not cleaned:
+        raise ValueError(f"{field_label} cannot be empty")
+    if len(cleaned) < min_len:
+        raise ValueError(f"{field_label} must be at least {min_len} characters")
+    if len(cleaned) > max_len:
+        raise ValueError(f"{field_label} cannot exceed {max_len} characters")
+    return cleaned
+
+
 class ChecklistCreate(BaseSchema):
     project_id: int
     name: str
     type: str
 
-    @field_validator("name", "type")
-    def validate_checklist_fields(cls, v):
-        if not v.strip():
-            raise ValueError("Field cannot be empty")
-        return v
+    @field_validator("name")
+    @classmethod
+    def validate_checklist_name(cls, v: str) -> str:
+        return _validate_checklist_text(
+            v, field_label="Checklist title", min_len=3, max_len=100
+        )
+
+    @field_validator("type")
+    @classmethod
+    def validate_checklist_type(cls, v: str) -> str:
+        return _validate_checklist_text(
+            v, field_label="Checklist type", min_len=2, max_len=50
+        )
 
 
 class ChecklistItemCreate(BaseSchema):
@@ -1288,10 +1314,11 @@ class ChecklistItemCreate(BaseSchema):
     item: str
 
     @field_validator("item")
-    def validate_item(cls, v):
-        if not v.strip():
-            raise ValueError("Checklist item cannot be empty")
-        return v
+    @classmethod
+    def validate_item(cls, v: str) -> str:
+        return _validate_checklist_text(
+            v, field_label="Checklist item", min_len=2, max_len=255
+        )
 
 
 class ChecklistLogCreate(BaseSchema):
@@ -1322,6 +1349,15 @@ class ChecklistUpdate(BaseSchema):
     description: Optional[str] = None
     project_id: Optional[int] = None
     is_active: Optional[bool] = None
+
+    @field_validator("name")
+    @classmethod
+    def validate_checklist_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return _validate_checklist_text(
+            v, field_label="Checklist title", min_len=3, max_len=100
+        )
 
 
 class ChecklistItemUpdate(BaseSchema):
