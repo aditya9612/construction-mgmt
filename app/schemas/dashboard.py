@@ -283,6 +283,10 @@ class LabourProfile(BaseModel):
     check_in_status: str
     is_checked_in: bool
     is_multi_project: bool = False
+    attendance_id: Optional[int] = None
+    check_in_time: Optional[datetime] = None
+    check_out_time: Optional[datetime] = None
+    check_in_time_ist: Optional[str] = None
 
 
 class LabourOverview(BaseModel):

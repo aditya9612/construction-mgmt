@@ -3178,11 +3178,29 @@ def _scope_to_project(query, column, project):
     return query.where(column == project.id) if project else query
 
 
+def _to_aware_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    """Attach UTC tzinfo when naive so serialized check-in/out timestamps are explicit UTC."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _format_ist_timestamp(dt: Optional[datetime]) -> Optional[str]:
+    """Convert a stored UTC timestamp into an IST display string."""
+    aware_utc = _to_aware_utc(dt)
+    if aware_utc is None:
+        return None
+    return localize_datetime(aware_utc).strftime("%d %b %Y %I:%M %p")
+
+
 @router.get(
     "/labour",
     response_model=LabourDashboardResponse,
 )
 async def labour_dashboard(
+    project_id: Optional[int] = Query(None, gt=0),
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(d.get_current_active_user),
 ):
@@ -3193,7 +3211,7 @@ async def labour_dashboard(
             detail="Not authorized",
         )
 
-    today = date.today()
+    today = get_naive_local_now().date()
     current_month = today.month
     current_year = today.year
     month_start = today.replace(day=1)
@@ -3228,7 +3246,35 @@ async def labour_dashboard(
     # Base filter for tenant isolation, only apply if user actually has a company_id (graceful for old data)
     tenant_filter = (Project.company_id == current_user.company_id) if current_user.company_id else True
 
-    if user_settings and user_settings.default_project_id:
+    if project_id is not None:
+        row = (
+            await db.execute(
+                select(Project, LabourProject.assigned_date)
+                .join(LabourProject, LabourProject.project_id == Project.id)
+                .where(
+                    LabourProject.labour_id == labour.id,
+                    LabourProject.project_id == project_id,
+                    tenant_filter,
+                )
+            )
+        ).first()
+        if row:
+            project, assigned_date = row[0], row[1]
+        else:
+            member_proj = await db.scalar(
+                select(Project)
+                .join(m.ProjectMember, m.ProjectMember.project_id == Project.id)
+                .where(
+                    m.ProjectMember.project_id == project_id,
+                    m.ProjectMember.user_id == current_user.id,
+                    tenant_filter,
+                )
+            )
+            if not member_proj:
+                raise HTTPException(status_code=404, detail="Project not found")
+            project = member_proj
+
+    if project is None and user_settings and user_settings.default_project_id:
         row = (
             await db.execute(
                 select(Project, LabourProject.assigned_date)
@@ -3325,16 +3371,43 @@ async def labour_dashboard(
 
     attendance_rows = (await db.execute(attendance_query)).scalars().all()
 
-    today_attendance = next(
-        (row for row in attendance_rows if row.attendance_date == today),
-        None,
+    today_att_rows = (
+        (
+            await db.execute(
+                select(UserAttendance)
+                .where(
+                    UserAttendance.user_id == current_user.id,
+                    UserAttendance.attendance_date == today,
+                )
+                .order_by(UserAttendance.id.desc())
+            )
+        )
+        .scalars()
+        .all()
     )
 
+    today_attendance = None
+    if project and today_att_rows:
+        today_attendance = next(
+            (row for row in today_att_rows if row.project_id == project.id),
+            today_att_rows[0],
+        )
+    elif today_att_rows:
+        today_attendance = today_att_rows[0]
+
     if today_attendance:
+        profile.attendance_id = today_attendance.id
+        profile.check_in_time = _to_aware_utc(today_attendance.in_time)
+        profile.check_out_time = _to_aware_utc(today_attendance.out_time)
+        profile.check_in_time_ist = _format_ist_timestamp(today_attendance.in_time)
+
         if today_attendance.out_time:
             profile.check_in_status = "CHECKED OUT"
             profile.is_checked_in = False
-        elif today_attendance.in_time:
+        elif today_attendance.in_time or today_attendance.status in (
+            AttendanceStatus.PRESENT,
+            AttendanceStatus.HALF_DAY,
+        ):
             profile.check_in_status = "CHECKED IN"
             profile.is_checked_in = True
 
@@ -3518,11 +3591,7 @@ async def labour_dashboard(
             LabourActivityItem(
                 title="Checked In",
                 description="Attendance marked",
-                time=(
-                    today_attendance.in_time.strftime("%d %b %Y %I:%M %p")
-                    if today_attendance.in_time
-                    else "-"
-                ),
+                time=_format_ist_timestamp(today_attendance.in_time) or "-",
             )
         )
 
