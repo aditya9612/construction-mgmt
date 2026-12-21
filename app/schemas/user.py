@@ -239,11 +239,44 @@ class UserAttendanceOut(BaseSchema):
             self.out_time = self.out_time.replace(tzinfo=timezone.utc)
         return self
 
+def _normalize_worker_codes(codes: Optional[List[str]]) -> Optional[List[str]]:
+    """Strip whitespace and remove blank entries from optional worker_codes list."""
+    if codes is None:
+        return None
+    cleaned = [c.strip() for c in codes if isinstance(c, str) and c.strip()]
+    return cleaned or None
+
+
 class ProxyBulkCheckInForm(BaseSchema):
     project_id: Optional[int] = None
-    user_ids: List[int]
+    user_ids: List[int] = []
+    worker_codes: Optional[List[str]] = None
     remarks: Optional[str] = None
 
+    @field_validator("worker_codes", mode="before")
+    @classmethod
+    def clean_worker_codes(cls, v):
+        return _normalize_worker_codes(v)
+
+    @model_validator(mode="after")
+    def require_target_users(self):
+        if not self.user_ids and not self.worker_codes:
+            raise ValueError("Provide at least one user_id or worker_code.")
+        return self
+
+
 class ProxyBulkCheckOutForm(BaseSchema):
-    attendance_ids: List[int]
+    attendance_ids: List[int] = []
+    worker_codes: Optional[List[str]] = None
     remarks: Optional[str] = None
+
+    @field_validator("worker_codes", mode="before")
+    @classmethod
+    def clean_worker_codes(cls, v):
+        return _normalize_worker_codes(v)
+
+    @model_validator(mode="after")
+    def require_target_attendances(self):
+        if not self.attendance_ids and not self.worker_codes:
+            raise ValueError("Provide at least one attendance_id or worker_code.")
+        return self

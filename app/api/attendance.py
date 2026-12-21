@@ -712,6 +712,57 @@ async def list_attendance(
 
 
 # ===================== PROXY BULK CHECK-IN =====================
+async def _resolve_worker_codes_to_user_ids(
+    db: AsyncSession,
+    *,
+    worker_codes: Optional[List[str]],
+    company_id: Optional[int],
+) -> List[int]:
+    """Resolve user-friendly Labour.worker_code values into linked User IDs scoped to the caller's company."""
+    if not worker_codes:
+        return []
+
+    unique_codes = list(dict.fromkeys(c.strip().upper() for c in worker_codes if c and c.strip()))
+    if not unique_codes:
+        return []
+
+    stmt = select(Labour).where(func.upper(Labour.worker_code).in_(unique_codes))
+    if company_id is not None:
+        stmt = stmt.where(Labour.company_id == company_id)
+
+    labours = (await db.execute(stmt)).scalars().all()
+    by_code = {lab.worker_code.strip().upper(): lab for lab in labours if lab.worker_code}
+
+    missing_codes = [code for code in unique_codes if code not in by_code]
+    if missing_codes:
+        if company_id is not None:
+            cross_tenant = (
+                await db.execute(
+                    select(Labour.worker_code).where(
+                        func.upper(Labour.worker_code).in_(missing_codes)
+                    )
+                )
+            ).scalars().all()
+            if cross_tenant:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Cross-tenant proxy attendance by worker_code not allowed",
+                )
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unknown worker code(s): {', '.join(missing_codes)}",
+        )
+
+    no_user = [code for code in unique_codes if by_code[code].user_id is None]
+    if no_user:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Labour account missing user mapping for worker code(s): {', '.join(no_user)}",
+        )
+
+    return [by_code[code].user_id for code in unique_codes]
+
+
 @router.post("/proxy-check-in")
 async def proxy_check_in(
     payload: ProxyBulkCheckInForm,
@@ -726,7 +777,12 @@ async def proxy_check_in(
     if payload.project_id:
         await assert_project_access(db, project_id=payload.project_id, current_user=current_user)
 
-    unique_user_ids = list(dict.fromkeys(payload.user_ids))
+    resolved_from_codes = await _resolve_worker_codes_to_user_ids(
+        db,
+        worker_codes=payload.worker_codes,
+        company_id=current_user.company_id,
+    )
+    unique_user_ids = list(dict.fromkeys([*payload.user_ids, *resolved_from_codes]))
 
     if current_user.company_id and unique_user_ids:
         users = (
@@ -801,19 +857,40 @@ async def proxy_check_out(
     current_user: User = Depends(require_permission("attendance.edit")),
     db: AsyncSession = Depends(get_db_session),
 ):
-    if current_user.company_id:
+    resolved_att_ids: List[int] = []
+    if payload.worker_codes:
+        resolved_uids = await _resolve_worker_codes_to_user_ids(
+            db,
+            worker_codes=payload.worker_codes,
+            company_id=current_user.company_id,
+        )
+        open_att_ids = (
+            await db.execute(
+                select(UserAttendance.id)
+                .where(
+                    UserAttendance.user_id.in_(resolved_uids),
+                    UserAttendance.out_time.is_(None),
+                )
+                .order_by(desc(UserAttendance.attendance_date), desc(UserAttendance.id))
+            )
+        ).scalars().all()
+        resolved_att_ids.extend(open_att_ids)
+
+    unique_attendance_ids = list(dict.fromkeys([*payload.attendance_ids, *resolved_att_ids]))
+
+    if current_user.company_id and unique_attendance_ids:
         valid_atts = (await db.execute(
             select(UserAttendance.id)
             .join(User, UserAttendance.user_id == User.id)
-            .where(UserAttendance.id.in_(payload.attendance_ids), User.company_id == current_user.company_id)
+            .where(UserAttendance.id.in_(unique_attendance_ids), User.company_id == current_user.company_id)
         )).scalars().all()
-        if len(valid_atts) != len(payload.attendance_ids):
+        if len(valid_atts) != len(unique_attendance_ids):
             raise HTTPException(status_code=403, detail="Cross-tenant proxy check-out not allowed")
 
     actual_out_time = get_naive_utc_now()
     checked_out_count = 0
 
-    for aid in payload.attendance_ids:
+    for aid in unique_attendance_ids:
         result = await db.execute(
             select(UserAttendance).where(UserAttendance.id == aid)
         )
