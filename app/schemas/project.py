@@ -1428,6 +1428,8 @@ class DrawingUpdate(BaseSchema):
 
     @field_validator("version")
     def validate_version(cls, v):
+        if v is None:
+            return v
         return validate_non_empty_string(v)
 
 

@@ -10200,6 +10200,9 @@ async def update_drawing(
         raise ValidationError("Approved drawing cannot be edited. Create new revision.")
 
     update_data = payload.model_dump(exclude_unset=True)
+    for _non_null_field in ("drawing_name", "version"):
+        if _non_null_field in update_data and update_data[_non_null_field] is None:
+            update_data.pop(_non_null_field)
 
     target_name = update_data.get("drawing_name", obj.drawing_name)
     target_version = update_data.get("version", obj.version)
