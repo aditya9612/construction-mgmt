@@ -9522,6 +9522,24 @@ async def delete_checklist(
     return {"message": "Checklist deleted successfully"}
 
 
+async def _assert_unique_checklist_item_name(
+    db: AsyncSession,
+    *,
+    checklist_id: int,
+    item_text: str,
+    exclude_id: Optional[int] = None,
+) -> None:
+    """Prevent duplicate checklist items (case/whitespace-insensitive) within a checklist."""
+    stmt = select(m.ChecklistItem.id).where(
+        m.ChecklistItem.checklist_id == checklist_id,
+        func.lower(func.trim(m.ChecklistItem.item)) == item_text.strip().lower(),
+    )
+    if exclude_id is not None:
+        stmt = stmt.where(m.ChecklistItem.id != exclude_id)
+    if await db.scalar(stmt):
+        raise HTTPException(status_code=400, detail="Checklist item already exists")
+
+
 @checklist_router.post("/items")
 async def add_item(
     data: s.ChecklistItemCreate,
@@ -9536,14 +9554,9 @@ async def add_item(
     except Exception:
         raise HTTPException(status_code=404, detail="Checklist not found")
 
-    existing = await db.scalar(
-        select(m.ChecklistItem).where(
-            m.ChecklistItem.checklist_id == data.checklist_id,
-            func.lower(func.trim(m.ChecklistItem.item)) == data.item.strip().lower(),
-        )
+    await _assert_unique_checklist_item_name(
+        db, checklist_id=data.checklist_id, item_text=data.item
     )
-    if existing:
-        raise HTTPException(status_code=400, detail="Checklist item already exists")
 
     obj = m.ChecklistItem(checklist_id=data.checklist_id, item=data.item)
     db.add(obj)
@@ -9592,8 +9605,25 @@ async def update_item(
     except Exception:
         raise HTTPException(status_code=404, detail="Checklist item not found")
 
-    for key, value in data.dict(exclude_unset=True).items():
-        setattr(item, key, value)
+    update_data = data.dict(exclude_unset=True)
+    new_item_text = update_data.pop("item", None)
+    if new_item_text is None:
+        new_item_text = update_data.pop("item_name", None)
+    else:
+        update_data.pop("item_name", None)
+
+    if new_item_text is not None:
+        await _assert_unique_checklist_item_name(
+            db,
+            checklist_id=item.checklist_id,
+            item_text=new_item_text,
+            exclude_id=item.id,
+        )
+        item.item = new_item_text
+
+    for key, value in update_data.items():
+        if hasattr(m.ChecklistItem, key):
+            setattr(item, key, value)
 
     await db.commit()
     await db.refresh(item)

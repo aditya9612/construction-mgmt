@@ -1361,10 +1361,20 @@ class ChecklistUpdate(BaseSchema):
 
 
 class ChecklistItemUpdate(BaseSchema):
+    item: Optional[str] = None
     item_name: Optional[str] = None
     description: Optional[str] = None
     is_required: Optional[bool] = None
     is_completed: Optional[bool] = None
+
+    @field_validator("item", "item_name")
+    @classmethod
+    def validate_item(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return _validate_checklist_text(
+            v, field_label="Checklist item", min_len=2, max_len=255
+        )
 
 
 # ===================== SitePhoto =====================
