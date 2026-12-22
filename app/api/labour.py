@@ -40,7 +40,7 @@ from app.models.owner import OwnerTransaction
 from app.models.approval import Approval
 from app.core.logger import logger
 import pandas as pd
-from app.utils.common import assert_project_access, generate_business_id
+from app.utils.common import assert_project_access, assert_users_active, generate_business_id
 from app.utils.qr import generate_qr
 from app.models.project import DSRLabour, Project, ProjectMember
 from app.models.quotation import QuotationLabour
@@ -123,6 +123,14 @@ router = APIRouter(
 
 VERSION_KEY = "cache_version:labour"
 ATTENDANCE_VERSION_KEY = "cache_version:labour_attendance"
+
+
+async def _bump_labour_caches(redis) -> None:
+    """Invalidate labour, dashboard, users, and projects list caches."""
+    await r.bump_cache_version(redis, VERSION_KEY)
+    await r.bump_cache_version(redis, "dashboard_version")
+    await r.bump_cache_version(redis, "cache_version:users")
+    await r.bump_cache_version(redis, "cache_version:projects")
 
 
 async def _validate_unique_labour_contact(
@@ -308,9 +316,7 @@ async def create_labour(
                 ],
             )
 
-            await r.bump_cache_version(redis, VERSION_KEY)
-            await r.bump_cache_version(redis, "dashboard_version")
-            await r.bump_cache_version(redis, "cache_version:users")
+            await _bump_labour_caches(redis)
 
             out = s.LabourOut.model_validate(obj)
             if project_id and out.project_id is None:
@@ -377,14 +383,18 @@ async def list_labour(
         .where(Labour.company_id == current_user.company_id)
     )
 
-    #  Subquery instead of JOIN
+    #  Subquery instead of JOIN (union of LabourProject & ProjectMember for SE/Admin consistency)
     if project_id:
-        subq = select(LabourProject.labour_id).where(
+        lp_subq = select(LabourProject.labour_id).where(
             LabourProject.project_id == project_id
         )
+        pm_subq = select(ProjectMember.user_id).where(
+            ProjectMember.project_id == project_id
+        )
+        project_filter = or_(Labour.id.in_(lp_subq), Labour.user_id.in_(pm_subq))
 
-        query = query.where(Labour.id.in_(subq))
-        count_query = count_query.where(Labour.id.in_(subq))
+        query = query.where(project_filter)
+        count_query = count_query.where(project_filter)
 
     if search:
         query = query.outerjoin(Contractor, Labour.contractor_id == Contractor.id)
@@ -777,9 +787,7 @@ async def update_labour(
         ],
     )
 
-    await r.bump_cache_version(redis, VERSION_KEY)
-    await r.bump_cache_version(redis, "dashboard_version")
-    await r.bump_cache_version(redis, "cache_version:users")
+    await _bump_labour_caches(redis)
 
     return s.LabourOut.model_validate(obj, from_attributes=True)
 
@@ -888,67 +896,81 @@ async def delete_labour(
                 if user_row:
                     user_row.is_active = False
 
-    await r.bump_cache_version(redis, VERSION_KEY)
-    await r.bump_cache_version(redis, "dashboard_version")
-    await r.bump_cache_version(redis, "cache_version:users")
+    await _bump_labour_caches(redis)
 
     return {"message": "Labour deleted permanently"}
 
 
-# @router.post("/assign-project", response_model=s.LabourProjectOut)
-# async def assign_labour_to_project(
-#     payload: s.LabourAssignProject,
-#     current_user: User = Depends(d.require_roles(LABOUR_WRITE_ROLES)),
-#     db: AsyncSession = Depends(get_db_session),
-# ):
-#     # check labour
-#     labour = await db.get(Labour, payload.labour_id)
-#     if not labour or (current_user.company_id is not None and labour.company_id != current_user.company_id):
-#         raise NotFoundError("Labour not found")
+@router.post("/assign-project", response_model=s.LabourProjectOut)
+async def assign_labour_to_project(
+    payload: s.LabourAssignProject,
+    current_user: User = Depends(d.require_permission("labour.edit")),
+    db: AsyncSession = Depends(get_db_session),
+    redis=Depends(d.get_request_redis),
+):
+    if current_user.company_id is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Super Admin cannot assign labour directly",
+        )
 
-#     # check project access
-#     await assert_project_access(
-#         db, project_id=payload.project_id, current_user=current_user
-#     )
+    labour = await db.get(Labour, payload.labour_id)
+    if not labour or labour.company_id != current_user.company_id:
+        raise NotFoundError("Labour not found")
 
-#     # prevent duplicate assignment
-#     existing = await db.scalar(
-#         select(LabourProject).where(
-#             LabourProject.labour_id == payload.labour_id,
-#             LabourProject.project_id == payload.project_id,
-#         )
-#     )
+    try:
+        await assert_project_access(
+            db, project_id=payload.project_id, current_user=current_user
+        )
+    except Exception:
+        raise NotFoundError("Project not found")
 
-#     if existing:
-#         raise ValidationError("Labour already assigned to this project")
+    if labour.status != LabourStatus.ACTIVE:
+        raise ValidationError(
+            f"Cannot assign project to inactive labour: {labour.labour_name}"
+        )
+    if labour.user_id:
+        await assert_users_active(
+            db,
+            user_ids=[labour.user_id],
+            context="assign project to",
+        )
 
-#     obj = LabourProject(
-#         labour_id=payload.labour_id,
-#         project_id=payload.project_id,
-#     )
+    existing = await db.scalar(
+        select(LabourProject).where(
+            LabourProject.labour_id == payload.labour_id,
+            LabourProject.project_id == payload.project_id,
+        )
+    )
+    if existing:
+        raise ValidationError("Labour already assigned to this project")
 
-#     db.add(obj)
+    obj = LabourProject(
+        labour_id=payload.labour_id,
+        project_id=payload.project_id,
+    )
+    db.add(obj)
 
-#     # If user exists for this labour, also map in ProjectMember
-#     if labour.user_id:
-#         pm_exists = await db.scalar(
-#             select(ProjectMember).where(
-#                 ProjectMember.project_id == payload.project_id,
-#                 ProjectMember.user_id == labour.user_id,
-#             )
-#         )
-#         if not pm_exists:
-#             db.add(
-#                 ProjectMember(
-#                     project_id=payload.project_id,
-#                     user_id=labour.user_id,
-#                 )
-#             )
+    if labour.user_id:
+        pm_exists = await db.scalar(
+            select(ProjectMember).where(
+                ProjectMember.project_id == payload.project_id,
+                ProjectMember.user_id == labour.user_id,
+            )
+        )
+        if not pm_exists:
+            db.add(
+                ProjectMember(
+                    project_id=payload.project_id,
+                    user_id=labour.user_id,
+                )
+            )
 
-#     await db.flush()
-#     await db.refresh(obj)
+    await db.flush()
+    await db.refresh(obj)
+    await _bump_labour_caches(redis)
 
-#     return s.LabourProjectOut.model_validate(obj)
+    return s.LabourProjectOut.model_validate(obj)
 
 
 # @router.put(

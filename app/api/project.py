@@ -732,23 +732,33 @@ class ProjectMembersRepository:
     ) -> tuple[list[User], int]:
         from app.models.user import User  # local import to avoid circulars
 
+        pm_subq = select(m.ProjectMember.user_id).where(
+            m.ProjectMember.project_id == project_id
+        )
+        lp_subq = (
+            select(Labour.user_id)
+            .join(LabourProject, LabourProject.labour_id == Labour.id)
+            .where(
+                LabourProject.project_id == project_id,
+                Labour.user_id.is_not(None),
+            )
+        )
+
         filters = [
-            m.ProjectMember.project_id == project_id,
             User.is_deleted == False,
+            or_(User.id.in_(pm_subq), User.id.in_(lp_subq)),
         ]
         if role is not None:
             filters.append(User.role == role)
 
         count_query = (
             select(func.count())
-            .select_from(m.ProjectMember)
-            .join(User, m.ProjectMember.user_id == User.id)
+            .select_from(User)
             .where(*filters)
         )
 
         query = (
             select(User)
-            .join(m.ProjectMember, m.ProjectMember.user_id == User.id)
             .where(*filters)
             .order_by(User.id.desc())
             .limit(limit)
@@ -1614,18 +1624,28 @@ class ProjectMembersService:
         existing = await self.members_repo.get_member(
             db, project_id=project_id, user_id=user_id
         )
-        if existing is None:
-            raise NotFoundError("Member not found")
-
-        await self.members_repo.remove_member(
-            db, project_id=project_id, user_id=user_id
-        )
-
-        # Keep LabourProject synced only for this specific project (preserving other project assignments)
         labour_id = await db.scalar(
             select(Labour.id).where(Labour.user_id == user_id)
         )
+        existing_lp = None
         if labour_id is not None:
+            existing_lp = await db.scalar(
+                select(LabourProject.id).where(
+                    LabourProject.labour_id == labour_id,
+                    LabourProject.project_id == project_id,
+                )
+            )
+
+        if existing is None and existing_lp is None:
+            raise NotFoundError("Member not found")
+
+        if existing is not None:
+            await self.members_repo.remove_member(
+                db, project_id=project_id, user_id=user_id
+            )
+
+        # Keep LabourProject synced only for this specific project (preserving other project assignments)
+        if existing_lp is not None:
             await db.execute(
                 delete(LabourProject).where(
                     LabourProject.labour_id == labour_id,
