@@ -310,6 +310,7 @@ async def create_labour(
 
             await r.bump_cache_version(redis, VERSION_KEY)
             await r.bump_cache_version(redis, "dashboard_version")
+            await r.bump_cache_version(redis, "cache_version:users")
 
             out = s.LabourOut.model_validate(obj)
             if project_id and out.project_id is None:
@@ -778,6 +779,7 @@ async def update_labour(
 
     await r.bump_cache_version(redis, VERSION_KEY)
     await r.bump_cache_version(redis, "dashboard_version")
+    await r.bump_cache_version(redis, "cache_version:users")
 
     return s.LabourOut.model_validate(obj, from_attributes=True)
 
@@ -888,6 +890,7 @@ async def delete_labour(
 
     await r.bump_cache_version(redis, VERSION_KEY)
     await r.bump_cache_version(redis, "dashboard_version")
+    await r.bump_cache_version(redis, "cache_version:users")
 
     return {"message": "Labour deleted permanently"}
 

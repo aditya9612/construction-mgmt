@@ -1,3 +1,4 @@
+from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 import re
@@ -318,3 +319,22 @@ async def assert_users_active(
         raise ValidationError(
             f"Cannot {context} inactive user/labour: {', '.join(inactive_names)}"
         )
+
+
+def normalize_role_filter(role: Optional[str]) -> Optional[str]:
+    """Validate and canonicalize an optional UserRole filter string."""
+    if role is None:
+        return None
+    cleaned = role.strip()
+    if not cleaned:
+        return None
+    from fastapi import HTTPException
+    from app.models.user import ROLES
+
+    canonical = {r.lower(): r for r in ROLES}.get(cleaned.lower())
+    if canonical is None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid role. Use one of: {ROLES}",
+        )
+    return canonical

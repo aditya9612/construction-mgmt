@@ -51,7 +51,7 @@ from app.core.dependencies import (
     require_roles,
     require_permission,
 )
-from app.utils.common import assert_project_access, assert_task_project, assert_users_active
+from app.utils.common import assert_project_access, assert_task_project, assert_users_active, normalize_role_filter
 import shutil
 import uuid
 import os
@@ -728,19 +728,28 @@ class ProjectMembersRepository:
         project_id: int,
         limit: int,
         offset: int,
+        role: Optional[str] = None,
     ) -> tuple[list[User], int]:
         from app.models.user import User  # local import to avoid circulars
+
+        filters = [
+            m.ProjectMember.project_id == project_id,
+            User.is_deleted == False,
+        ]
+        if role is not None:
+            filters.append(User.role == role)
 
         count_query = (
             select(func.count())
             .select_from(m.ProjectMember)
-            .where(m.ProjectMember.project_id == project_id)
+            .join(User, m.ProjectMember.user_id == User.id)
+            .where(*filters)
         )
 
         query = (
             select(User)
             .join(m.ProjectMember, m.ProjectMember.user_id == User.id)
-            .where(m.ProjectMember.project_id == project_id)
+            .where(*filters)
             .order_by(User.id.desc())
             .limit(limit)
             .offset(offset)
@@ -1570,11 +1579,13 @@ class ProjectMembersService:
         project_id: int,
         limit: int,
         offset: int,
+        role: Optional[str] = None,
     ) -> PaginatedResponse[s.ProjectMemberOut]:
         project = await _get_scoped_project(db, project_id, current_user)
+        canonical_role = normalize_role_filter(role)
 
         users, total = await self.members_repo.list_members(
-            db, project_id=project_id, limit=limit, offset=offset
+            db, project_id=project_id, limit=limit, offset=offset, role=canonical_role
         )
         items: list[s.ProjectMemberOut] = []
         for user in users:
@@ -1609,6 +1620,19 @@ class ProjectMembersService:
         await self.members_repo.remove_member(
             db, project_id=project_id, user_id=user_id
         )
+
+        # Keep LabourProject synced only for this specific project (preserving other project assignments)
+        labour_id = await db.scalar(
+            select(Labour.id).where(Labour.user_id == user_id)
+        )
+        if labour_id is not None:
+            await db.execute(
+                delete(LabourProject).where(
+                    LabourProject.labour_id == labour_id,
+                    LabourProject.project_id == project_id,
+                )
+            )
+            await db.flush()
 
 
 class MilestonesService:
@@ -4030,6 +4054,8 @@ async def assign_project_member(
         )
         await bump_cache_version(redis, VERSION_KEY)
         await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        await bump_cache_version(redis, "cache_version:users")
+        await bump_cache_version(redis, "cache_version:labour")
     except Exception:
         logger.exception(
             f"Assign member failed user_id={user_id} project_id={project_id}"
@@ -4048,12 +4074,16 @@ async def list_project_members(
     project_id: int,
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    role: Optional[str] = Query(
+        None,
+        description="Optional role filter (e.g. Labour, SiteEngineer)",
+    ),
     current_user: User = Depends(require_permission("projects.view")),
     db: AsyncSession = Depends(get_db_session),
     service: ProjectMembersService = Depends(get_project_members_service),
 ):
     return await service.list_members(
-        db, current_user, project_id=project_id, limit=limit, offset=offset
+        db, current_user, project_id=project_id, limit=limit, offset=offset, role=role
     )
 
 
@@ -4074,6 +4104,8 @@ async def remove_project_member(
         )
         await bump_cache_version(redis, VERSION_KEY)
         await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
+        await bump_cache_version(redis, "cache_version:users")
+        await bump_cache_version(redis, "cache_version:labour")
     except Exception:
         logger.exception(
             f"Remove member failed user_id={user_id} project_id={project_id}"

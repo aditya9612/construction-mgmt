@@ -14,6 +14,7 @@ from app.models.user import ROLES, ActivityLog, User, UserAuditLog, UserRole
 from app.schemas.base import PaginationMeta, PaginatedResponse
 from app.schemas.user import UserAuditOut, UserOut, UserCreatePayload, UserUpdatePayload
 from app.services.rbac_audit import record_rbac_audit
+from app.utils.common import assert_project_access, normalize_role_filter
 from app.utils.helpers import AppError, ConflictError, NotFoundError
 from app.core.logger import logger
 from fastapi import Depends, File, Request, UploadFile, Query, APIRouter
@@ -342,6 +343,15 @@ async def list_users(
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     search: Optional[str] = None,
+    project_id: Optional[int] = Query(
+        None,
+        gt=0,
+        description="Optional project ID to return only users mapped to that project",
+    ),
+    role: Optional[str] = Query(
+        None,
+        description="Optional role filter (e.g. Labour, SiteEngineer)",
+    ),
     current_user: User = Depends(
         require_roles([
             UserRole.ADMIN.value,
@@ -353,12 +363,22 @@ async def list_users(
     db: AsyncSession = Depends(get_db_session),
     redis=Depends(get_request_redis),
 ):
+    canonical_role = normalize_role_filter(role)
+
+    if project_id is not None:
+        try:
+            await assert_project_access(
+                db, project_id=project_id, current_user=current_user
+            )
+        except Exception:
+            raise NotFoundError("Project not found")
+
     version = await get_cache_version(redis, VERSION_KEY)
 
     cache_key = (
         f"cache:users:list:{version}:"
         f"{current_user.id}:{current_user.role}:"
-        f"{limit}:{offset}:{search}"
+        f"{limit}:{offset}:{search}:{project_id}:{canonical_role}"
     )
 
     cached = await cache_get_json(redis, cache_key)
@@ -369,6 +389,29 @@ async def list_users(
     count_query = select(func.count()).select_from(User).where(
         User.is_deleted == False, User.company_id == current_user.company_id
     )
+
+    if project_id is not None:
+        from app.models.labour import Labour, LabourProject
+        from app.models.project import ProjectMember
+
+        pm_subq = select(ProjectMember.user_id).where(
+            ProjectMember.project_id == project_id
+        )
+        lp_subq = (
+            select(Labour.user_id)
+            .join(LabourProject, LabourProject.labour_id == Labour.id)
+            .where(
+                LabourProject.project_id == project_id,
+                Labour.user_id.is_not(None),
+            )
+        )
+        project_filter = or_(User.id.in_(pm_subq), User.id.in_(lp_subq))
+        query = query.where(project_filter)
+        count_query = count_query.where(project_filter)
+
+    if canonical_role is not None:
+        query = query.where(User.role == canonical_role)
+        count_query = count_query.where(User.role == canonical_role)
 
     if search:
         like = f"%{search}%"
