@@ -1,6 +1,7 @@
 import logging
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, status
 from sqlalchemy import select, func
+from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import aliased
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -206,51 +207,59 @@ async def create_approval(
             detail="A pending approval request already exists for this entity.",
         )
 
-    obj = Approval(
-        entity_type=payload.entity_type,
-        entity_id=payload.entity_id,
-        requested_by=current_user.id,
-        remarks=payload.remarks,
-        status="Pending",
-    )
-    db.add(obj)
-    await db.flush()
-
-    entity_type_lower = payload.entity_type.lower()
-    if entity_type_lower == "boq":
-        entity.approval_status = "Pending"
-
-    elif entity_type_lower == "measurement":
-        entity.status = "SUBMITTED"
-
-    elif entity_type_lower == "purchase_order":
-        if entity.status not in ["CREATED", "REJECTED"]:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Cannot submit PO for approval. Current status is {entity.status}",
-            )
-        entity.status = "PENDING"
-
-    elif entity_type_lower == "document":
-        if entity.status not in [DocumentStatus.PENDING, DocumentStatus.REJECTED]:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Cannot submit document for approval. Current status is {entity.status}",
-            )
-        entity.status = DocumentStatus.UNDER_REVIEW
-
-    elif entity_type_lower == "drawing":
-        entity.approval_status = DocumentStatus.UNDER_REVIEW
-        entity.approval_id = obj.id
-
     try:
+        obj = Approval(
+            entity_type=payload.entity_type,
+            entity_id=payload.entity_id,
+            requested_by=current_user.id,
+            remarks=payload.remarks,
+            status="Pending",
+        )
+        db.add(obj)
+        await db.flush()
+
+        entity_type_lower = payload.entity_type.lower()
+        if entity_type_lower == "boq":
+            entity.approval_status = "Pending"
+
+        elif entity_type_lower == "measurement":
+            entity.status = "SUBMITTED"
+
+        elif entity_type_lower == "purchase_order":
+            if entity.status not in ["CREATED", "REJECTED"]:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Cannot submit PO for approval. Current status is {entity.status}",
+                )
+            entity.status = "PENDING"
+
+        elif entity_type_lower == "document":
+            if entity.status not in [DocumentStatus.PENDING, DocumentStatus.REJECTED]:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Cannot submit document for approval. Current status is {entity.status}",
+                )
+            entity.status = DocumentStatus.UNDER_REVIEW
+
+        elif entity_type_lower == "drawing":
+            entity.approval_status = DocumentStatus.UNDER_REVIEW
+            entity.approval_id = obj.id
+
         await db.commit()
         await db.refresh(obj)
+    except HTTPException:
+        await db.rollback()
+        raise
+    except (DataError, IntegrityError) as exc:
+        await db.rollback()
+        logger.warning(f"Validation/integrity error creating approval request: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid input data for approval request.",
+        )
     except Exception as exc:
         await db.rollback()
         logger.exception(f"Failed to create approval request: {exc}")
-        if isinstance(exc, HTTPException):
-            raise
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="An unexpected error occurred while creating the approval.",
@@ -288,12 +297,12 @@ async def _filter_approvals_for_user(db: AsyncSession, current_user: User, rows:
         ).all()
     )
 
-    drawing_ids = [a.entity_id for a, _, _ in rows if a.entity_type == "drawing"]
-    boq_ids = [a.entity_id for a, _, _ in rows if a.entity_type == "boq"]
-    meas_ids = [a.entity_id for a, _, _ in rows if a.entity_type == "measurement"]
-    po_ids = [a.entity_id for a, _, _ in rows if a.entity_type == "purchase_order"]
-    doc_ids = [a.entity_id for a, _, _ in rows if a.entity_type == "document"]
-    bill_ids = [a.entity_id for a, _, _ in rows if a.entity_type == "bill"]
+    drawing_ids = [a.entity_id for a, _, _ in rows if (a.entity_type or "").lower() == "drawing"]
+    boq_ids = [a.entity_id for a, _, _ in rows if (a.entity_type or "").lower() == "boq"]
+    meas_ids = [a.entity_id for a, _, _ in rows if (a.entity_type or "").lower() == "measurement"]
+    po_ids = [a.entity_id for a, _, _ in rows if (a.entity_type or "").lower() == "purchase_order"]
+    doc_ids = [a.entity_id for a, _, _ in rows if (a.entity_type or "").lower() == "document"]
+    bill_ids = [a.entity_id for a, _, _ in rows if (a.entity_type or "").lower() == "bill"]
 
     entity_project_map = {}
     if drawing_ids:
@@ -327,7 +336,7 @@ async def _filter_approvals_for_user(db: AsyncSession, current_user: User, rows:
         if approval.requested_by == current_user.id:
             filtered_rows.append(row)
         else:
-            proj_id = entity_project_map.get((approval.entity_type, approval.entity_id))
+            proj_id = entity_project_map.get(((approval.entity_type or "").lower(), approval.entity_id))
             if proj_id is not None and proj_id in user_project_ids:
                 filtered_rows.append(row)
     return filtered_rows
@@ -555,6 +564,13 @@ async def approve(
             type="success",
         )
         await db.commit()
+    except (DataError, IntegrityError) as exc:
+        await db.rollback()
+        logger.warning(f"Validation/integrity error committing approval {id}: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid input data for approval.",
+        )
     except Exception as exc:
         await db.rollback()
         logger.exception(f"Unexpected error committing approval {id}: {exc}")
@@ -685,6 +701,13 @@ async def reject(
             type="alert",
         )
         await db.commit()
+    except (DataError, IntegrityError) as exc:
+        await db.rollback()
+        logger.warning(f"Validation/integrity error committing rejection {id}: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid input data for rejection.",
+        )
     except Exception as exc:
         await db.rollback()
         logger.exception(f"Unexpected error committing rejection {id}: {exc}")
