@@ -1204,6 +1204,80 @@ class QCCreate(BaseSchema):
         return v
 
 
+class QCUpdate(BaseSchema):
+    project_id: Optional[int] = None
+    task_id: Optional[int] = None
+    dsr_id: Optional[int] = None
+    inspection_type: Optional[str] = None
+    test_type: Optional[str] = None
+    result: Optional[float] = None
+    standard_value: Optional[float] = None
+    status: Optional[QCStatus] = None
+    engineer_name: Optional[str] = None
+    remarks: Optional[str] = None
+    remove_report_file: Optional[bool] = None
+
+    @field_validator("inspection_type", "test_type", "engineer_name")
+    @classmethod
+    def validate_optional_text_fields(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        if not v.strip():
+            raise ValueError("Field cannot be empty")
+        return v
+
+
+class QCUpdateForm:
+    """Multipart/form-data dependency for QC update requests with optional photo/report upload."""
+
+    def __init__(
+        self,
+        project_id: Optional[int] = Form(None),
+        task_id: Optional[int] = Form(None),
+        dsr_id: Optional[int] = Form(None),
+        inspection_type: Optional[str] = Form(None),
+        test_type: Optional[str] = Form(None),
+        result: Optional[float] = Form(None),
+        standard_value: Optional[float] = Form(None),
+        status: Optional[QCStatus] = Form(None),
+        engineer_name: Optional[str] = Form(None),
+        remarks: Optional[str] = Form(None),
+        remove_report_file: bool = Form(False),
+    ):
+        self.project_id = project_id
+        self.task_id = task_id
+        self.dsr_id = dsr_id
+        self.inspection_type = inspection_type
+        self.test_type = test_type
+        self.result = result
+        self.standard_value = standard_value
+        self.status = status
+        self.engineer_name = engineer_name
+        self.remarks = remarks
+        self.remove_report_file = remove_report_file
+
+    def to_schema(self) -> QCUpdate:
+        data = {
+            key: val
+            for key, val in {
+                "project_id": self.project_id,
+                "task_id": self.task_id,
+                "dsr_id": self.dsr_id,
+                "inspection_type": self.inspection_type,
+                "test_type": self.test_type,
+                "result": self.result,
+                "standard_value": self.standard_value,
+                "status": self.status,
+                "engineer_name": self.engineer_name,
+                "remarks": self.remarks,
+            }.items()
+            if val is not None
+        }
+        if self.remove_report_file:
+            data["remove_report_file"] = True
+        return QCUpdate(**data)
+
+
 class QCOut(QCCreate):
     id: int
     report_file_url: Optional[str] = None

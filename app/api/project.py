@@ -9168,7 +9168,9 @@ async def list_qc(
 @qc_router.put("/{qc_id}", response_model=s.QCOut)
 async def update_qc(
     qc_id: int,
-    data: s.QCCreate,
+    request: Request,
+    payload: s.QCUpdateForm = Depends(),
+    report_file: Optional[UploadFile] = File(None),
     db: AsyncSession = Depends(get_db_session),
     redis=Depends(get_request_redis),
     current_user: User = Depends(require_permission("qc.edit")),
@@ -9181,16 +9183,73 @@ async def update_qc(
     except Exception:
         raise HTTPException(status_code=404, detail="QC record not found")
 
-    if data.project_id != obj.project_id:
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "application/json" in content_type:
         try:
-            await assert_project_access(db, project_id=data.project_id, current_user=current_user)
+            raw_json = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON request body")
+        if not isinstance(raw_json, dict):
+            raise HTTPException(status_code=422, detail="JSON body must be an object")
+        from pydantic import ValidationError as PydanticValidationError
+
+        try:
+            qc_update = s.QCUpdate.model_validate(raw_json)
+        except PydanticValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors())
+        update_data = qc_update.model_dump(exclude_unset=True)
+    else:
+        from pydantic import ValidationError as PydanticValidationError
+
+        try:
+            qc_update = payload.to_schema()
+        except PydanticValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors())
+        update_data = qc_update.model_dump(exclude_unset=True)
+
+        # Allow query-param overrides if sent alongside multipart file (matching POST /qc style)
+        qp_updates = {
+            k: v
+            for k, v in request.query_params.items()
+            if k in s.QCUpdate.model_fields and k not in update_data
+        }
+        if qp_updates:
+            try:
+                qp_schema = s.QCUpdate.model_validate(qp_updates)
+            except PydanticValidationError as exc:
+                raise HTTPException(status_code=422, detail=exc.errors())
+            update_data.update(qp_schema.model_dump(exclude_unset=True))
+
+    remove_report_file = bool(update_data.pop("remove_report_file", False))
+    for _non_null_field in (
+        "project_id",
+        "inspection_type",
+        "test_type",
+        "result",
+        "standard_value",
+        "status",
+        "engineer_name",
+    ):
+        if _non_null_field in update_data and update_data[_non_null_field] is None:
+            update_data.pop(_non_null_field)
+
+    target_project_id = update_data.get("project_id", obj.project_id)
+    if target_project_id != obj.project_id:
+        try:
+            await assert_project_access(db, project_id=target_project_id, current_user=current_user)
         except Exception:
             raise HTTPException(status_code=404, detail="Target project not found")
 
-    if data.task_id:
-        await assert_task_project(db, data.task_id, data.project_id)
+    target_task_id = update_data.get("task_id", obj.task_id)
+    if target_task_id:
+        await assert_task_project(db, target_task_id, target_project_id)
 
-    for k, v in data.dict().items():
+    if report_file and report_file.filename and report_file.filename.strip():
+        obj.report_file_url = await validate_and_save_qc_file(report_file)
+    elif remove_report_file:
+        obj.report_file_url = None
+
+    for k, v in update_data.items():
         setattr(obj, k, v)
 
     try:
