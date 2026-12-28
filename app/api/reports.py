@@ -23,6 +23,13 @@ from reportlab.platypus import (
     Image,
 )
 
+from app.utils.pdf_fonts import (
+    contains_devanagari,
+    draw_pdf_footer_text,
+    make_pdf_paragraph,
+    style_for_pdf_text,
+)
+
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
@@ -251,10 +258,10 @@ class PdfReportBuilder:
                 leading=14,
                 spaceAfter=0,
             )
-            logo_img = Paragraph(f"<b>{brand}</b>", brand_style)
+            logo_img = make_pdf_paragraph(f"<b>{brand}</b>", brand_style, escape_html=False)
 
         if self.center_header:
-            title_para = Paragraph(f"<b>{title}</b>", self.title_center_style)
+            title_para = make_pdf_paragraph(f"<b>{title}</b>", self.title_center_style, escape_html=False)
             side_w = max(self.logo_max_width + 0.15 * inch, 1.45 * inch)
             center_w = self.usable_width - 2 * side_w
             header_table = Table(
@@ -277,9 +284,9 @@ class PdfReportBuilder:
             )
             self.elements.append(header_table)
             if subtitle:
-                self.elements.append(Paragraph(subtitle, self.subtitle_center_style))
+                self.elements.append(make_pdf_paragraph(subtitle, self.subtitle_center_style, escape_html=False))
         else:
-            title_para = Paragraph(f"<b>{title}</b>", self.title_right_style)
+            title_para = make_pdf_paragraph(f"<b>{title}</b>", self.title_right_style, escape_html=False)
             header_data = [[logo_img, title_para]]
             header_table = Table(
                 header_data, colWidths=[2.3 * inch, self.usable_width - 2.3 * inch]
@@ -297,7 +304,7 @@ class PdfReportBuilder:
             )
             self.elements.append(header_table)
             if subtitle:
-                self.elements.append(Paragraph(subtitle, self.subtitle_style))
+                self.elements.append(make_pdf_paragraph(subtitle, self.subtitle_style, escape_html=False))
         self.elements.append(Spacer(1, 0.14 * inch))
 
     def _next_no(self) -> int:
@@ -312,13 +319,29 @@ class PdfReportBuilder:
         no = self._next_no()
         data = []
         for label1, value1, label2, value2 in rows:
-            v1 = value1 if isinstance(value1, Paragraph) else str(value1)
-            v2 = value2 if isinstance(value2, Paragraph) else str(value2)
+            v1 = (
+                value1
+                if isinstance(value1, Paragraph)
+                else (
+                    make_pdf_paragraph(value1, self.normal_style, escape_html=True)
+                    if contains_devanagari(value1)
+                    else str(value1)
+                )
+            )
+            v2 = (
+                value2
+                if isinstance(value2, Paragraph)
+                else (
+                    make_pdf_paragraph(value2, self.normal_style, escape_html=True)
+                    if contains_devanagari(value2)
+                    else str(value2)
+                )
+            )
             data.append(
                 [
-                    Paragraph(f"<b>{label1}</b>", self.bold_style),
+                    make_pdf_paragraph(f"<b>{label1}</b>", self.bold_style, escape_html=False),
                     v1,
-                    Paragraph(f"<b>{label2}</b>", self.bold_style),
+                    make_pdf_paragraph(f"<b>{label2}</b>", self.bold_style, escape_html=False),
                     v2,
                 ]
             )
@@ -343,7 +366,9 @@ class PdfReportBuilder:
                 ]
             )
         )
-        self.elements.append(Paragraph(f"{no}. {heading}", self.heading2_style))
+        self.elements.append(
+            make_pdf_paragraph(f"{no}. {heading}", self.heading2_style, escape_html=False)
+        )
         self.elements.append(table)
         self.elements.append(Spacer(1, 0.16 * inch))
         return self
@@ -352,7 +377,13 @@ class PdfReportBuilder:
         """lines: list of HTML strings (already containing <b> tags as needed)."""
         no = self._next_no()
         data = [
-            [Paragraph(line, self.bold_style if i == 0 else self.normal_style)]
+            [
+                make_pdf_paragraph(
+                    line,
+                    self.bold_style if i == 0 else self.normal_style,
+                    escape_html=False,
+                )
+            ]
             for i, line in enumerate(lines)
         ]
         box = Table(data, colWidths=[self.usable_width])
@@ -368,7 +399,9 @@ class PdfReportBuilder:
                 ]
             )
         )
-        self.elements.append(Paragraph(f"{no}. {heading}", self.heading2_style))
+        self.elements.append(
+            make_pdf_paragraph(f"{no}. {heading}", self.heading2_style, escape_html=False)
+        )
         self.elements.append(box)
         self.elements.append(Spacer(1, 0.16 * inch))
         return self
@@ -384,9 +417,13 @@ class PdfReportBuilder:
         col_alignments: Optional[Sequence[str]] = None,
     ):
         no = self._next_no()
-        self.elements.append(Paragraph(f"{no}. {heading}", self.heading2_style))
+        self.elements.append(
+            make_pdf_paragraph(f"{no}. {heading}", self.heading2_style, escape_html=False)
+        )
         if not rows:
-            self.elements.append(Paragraph(empty_text, self.normal_style))
+            self.elements.append(
+                make_pdf_paragraph(empty_text, self.normal_style, escape_html=False)
+            )
             self.elements.append(Spacer(1, 0.16 * inch))
             return self
 
@@ -399,9 +436,10 @@ class PdfReportBuilder:
         ]
 
         header_row = [
-            Paragraph(
+            make_pdf_paragraph(
                 f"<b>{h}</b>",
                 self._get_aligned_style(self.table_header_style, alignments[idx]),
+                escape_html=False,
             )
             for idx, h in enumerate(headers)
         ]
@@ -409,12 +447,13 @@ class PdfReportBuilder:
             [
                 v
                 if isinstance(v, Paragraph)
-                else Paragraph(
+                else make_pdf_paragraph(
                     str(v),
                     self._get_aligned_style(
                         self.small_style,
                         alignments[idx] if idx < len(alignments) else "LEFT",
                     ),
+                    escape_html=False,
                 )
                 for idx, v in enumerate(row)
             ]
@@ -448,12 +487,13 @@ class PdfReportBuilder:
             total_row_p = [
                 v
                 if isinstance(v, Paragraph)
-                else Paragraph(
+                else make_pdf_paragraph(
                     f"<b>{v}</b>",
                     self._get_aligned_style(
                         self.small_bold_style,
                         alignments[idx] if idx < len(alignments) else "LEFT",
                     ),
+                    escape_html=False,
                 )
                 for idx, v in enumerate(total_row)
             ]
@@ -477,7 +517,11 @@ class PdfReportBuilder:
 
     def add_paragraph(self, text: str, bold: bool = False):
         self.elements.append(
-            Paragraph(text, self.bold_style if bold else self.normal_style)
+            make_pdf_paragraph(
+                text,
+                self.bold_style if bold else self.normal_style,
+                escape_html=False,
+            )
         )
         return self
 
@@ -505,7 +549,13 @@ class PdfReportBuilder:
             )
             canvas.drawString(page_w - 5 * cm, 1.2 * cm, "Approved By: ______________")
 
-            canvas.drawString(cm, 0.8 * cm, footer_note)
+            draw_pdf_footer_text(
+                canvas,
+                cm,
+                0.8 * cm,
+                footer_note,
+                max_width=max(page_w - 7 * cm, 120),
+            )
             canvas.drawRightString(page_w - cm, 0.8 * cm, f"Page {page_num}")
             canvas.restoreState()
 

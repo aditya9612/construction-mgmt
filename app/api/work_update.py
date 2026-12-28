@@ -42,6 +42,7 @@ from sqlalchemy.orm import selectinload
 from app.core import dependencies as d
 from app.core.logger import logger
 from app.core.validators import validate_and_save_image
+from app.utils.pdf_fonts import style_for_pdf_text
 from app.db.session import get_db_session
 
 from app.models.master_data import ActivityType
@@ -665,6 +666,10 @@ def export_work_updates_pdf(
     table_data = [header_row]
 
     for item in work_updates:
+        proj_text = item.project.project_name if item.project else ""
+        task_text = item.task.title if item.task else ""
+        eng_text = item.created_by.full_name if item.created_by else ""
+        desc_text = (item.work_description or "")[:120]
         table_data.append(
             [
                 Paragraph(escape(item.business_id or ""), cell_center_style),
@@ -673,20 +678,20 @@ def export_work_updates_pdf(
                     cell_center_style,
                 ),
                 Paragraph(
-                    escape(item.project.project_name if item.project else ""),
-                    cell_left_style,
+                    escape(proj_text),
+                    style_for_pdf_text(cell_left_style, proj_text),
                 ),
                 Paragraph(
-                    escape(item.task.title if item.task else ""),
-                    cell_left_style,
+                    escape(task_text),
+                    style_for_pdf_text(cell_left_style, task_text),
                 ),
                 Paragraph(
-                    escape(item.created_by.full_name if item.created_by else ""),
-                    cell_left_style,
+                    escape(eng_text),
+                    style_for_pdf_text(cell_left_style, eng_text),
                 ),
                 Paragraph(
-                    escape((item.work_description or "")[:120]),
-                    cell_left_style,
+                    escape(desc_text),
+                    style_for_pdf_text(cell_left_style, desc_text),
                 ),
                 Paragraph(
                     escape(str(round(float(item.total_hours or 0), 2))),

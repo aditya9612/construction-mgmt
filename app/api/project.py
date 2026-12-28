@@ -97,6 +97,7 @@ from app.utils.common import (
     assert_task_project,
 )
 from app.utils.qr import generate_qr
+from app.utils.pdf_fonts import contains_devanagari, make_pdf_paragraph
 from app.models.labour import LabourProject
 
 _PROJECT_STATUS_LABELS = {
@@ -8611,7 +8612,13 @@ async def work_progress_pdf_report(
 
         elements.append(Paragraph("WORK PROGRESS REPORT", styles["Title"]))
         elements.append(Spacer(1, 10))
-        elements.append(Paragraph(f"Project : {project_name}", styles["Heading2"]))
+        elements.append(
+            make_pdf_paragraph(
+                f"Project : {project_name}",
+                styles["Heading2"],
+                escape_html=True,
+            )
+        )
         elements.append(Paragraph(f"Project ID : {project.id}", styles["Normal"]))
         elements.append(
             Paragraph(
@@ -8653,7 +8660,19 @@ async def work_progress_pdf_report(
             if status_value == WorkActivityStatus.DELAY.value:
                 delayed_activities.append(activity)
 
-        table = PdfTable(table_data)
+        if any(contains_devanagari(row[0]) for row in table_data[1:]):
+            for idx in range(1, len(table_data)):
+                if contains_devanagari(table_data[idx][0]):
+                    table_data[idx][0] = make_pdf_paragraph(
+                        table_data[idx][0], styles["Normal"], escape_html=True
+                    )
+            table = PdfTable(
+                table_data,
+                colWidths=[172, 68, 72, 72, 50, 98],
+                repeatRows=1,
+            )
+        else:
+            table = PdfTable(table_data)
         table.setStyle(
             TableStyle(
                 [
@@ -8739,7 +8758,15 @@ async def work_progress_pdf_report(
             )
 
         if len(delay_table) > 1:
-            dt = PdfTable(delay_table)
+            if any(contains_devanagari(row[0]) for row in delay_table[1:]):
+                for idx in range(1, len(delay_table)):
+                    if contains_devanagari(delay_table[idx][0]):
+                        delay_table[idx][0] = make_pdf_paragraph(
+                            delay_table[idx][0], styles["Normal"], escape_html=True
+                        )
+                dt = PdfTable(delay_table, colWidths=[280, 120, 120], repeatRows=1)
+            else:
+                dt = PdfTable(delay_table)
             dt.setStyle(
                 TableStyle(
                     [

@@ -36,6 +36,7 @@ from app.schemas.owner import (
 )
 from app.utils.common import generate_business_id
 from app.utils.helpers import NotFoundError, ValidationError
+from app.utils.pdf_fonts import contains_devanagari, make_pdf_paragraph
 
 router = APIRouter(
     prefix="/owners",
@@ -650,7 +651,13 @@ async def export_owner_ledger_pdf(
         elements.append(Paragraph("OWNER LEDGER REPORT", styles["Title"]))
         elements.append(Spacer(1, 10))
 
-        elements.append(Paragraph(f"Owner: {owner.owner_name}", styles["Normal"]))
+        elements.append(
+            make_pdf_paragraph(
+                f"Owner: {owner.owner_name or ''}",
+                styles["Normal"],
+                escape_html=True,
+            )
+        )
         elements.append(Spacer(1, 10))
 
         elements.append(Paragraph(f"Total Credit: {total_credit}", styles["Normal"]))
@@ -661,30 +668,59 @@ async def export_owner_ledger_pdf(
         elements.append(Spacer(1, 15))
 
         data = [["Sr. No.", "Date", "Type", "Amount", "Reference", "Description"]]
+        raw_rows = []
 
         for idx, t in enumerate(transactions, start=1):
-            data.append(
+            raw_rows.append(
                 [
                     str(idx),
                     str(t.created_at),
-                    t.type,
+                    str(t.type),
                     f"{(t.amount or Decimal('0')):.2f}",
                     f"{t.reference_type} ({t.reference_id})",
                     t.description or "",
                 ]
             )
 
-        table = Table(data)
+        has_devanagari = any(
+            contains_devanagari(cell) for row in raw_rows for cell in row
+        )
+        if has_devanagari:
+            cell_style = styles["BodyText"].clone(
+                "OwnerLedgerCell",
+                fontSize=8.5,
+                leading=11,
+            )
+            for row in raw_rows:
+                data.append(
+                    [
+                        row[0],
+                        row[1],
+                        row[2],
+                        row[3],
+                        make_pdf_paragraph(row[4], cell_style, escape_html=True),
+                        make_pdf_paragraph(row[5], cell_style, escape_html=True),
+                    ]
+                )
+            table = Table(data, colWidths=[40, 108, 52, 60, 88, 120], repeatRows=1)
+        else:
+            data.extend(raw_rows)
+            table = Table(data)
 
-        table.setStyle(
-            TableStyle(
+        table_style_cmds = [
+            ("BACKGROUND", (0, 0), (-1, 0), colors.grey),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("GRID", (0, 0), (-1, -1), 1, colors.black),
+        ]
+        if has_devanagari:
+            table_style_cmds.extend(
                 [
-                    ("BACKGROUND", (0, 0), (-1, 0), colors.grey),
-                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                    ("GRID", (0, 0), (-1, -1), 1, colors.black),
+                    ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ]
             )
-        )
+
+        table.setStyle(TableStyle(table_style_cmds))
 
         elements.append(table)
 
