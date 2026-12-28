@@ -20,7 +20,7 @@ from app.models.user import User
 from app.core.enums import DocumentStatus
 from app.schemas.base import PaginatedResponse, PaginationMeta
 from app.schemas.document import DocumentCreate, DocumentOut, DocumentUpdate, DocumentStats
-from app.utils.helpers import NotFoundError, ValidationError
+from app.utils.helpers import BadRequestError, NotFoundError, ValidationError
 
 router = APIRouter(prefix="/documents", tags=["documents"], dependencies=[default_rate_limiter_dependency()])
 
@@ -60,6 +60,45 @@ def is_real_value(value):
     - Swagger placeholder "string"
     """
     return value not in (None, "", "string")
+
+
+def _clean_document_title(raw_title: Optional[str], *, label: str = "Document title") -> str:
+    """Trim and validate document/folder title length against VARCHAR(255)."""
+    cleaned = (raw_title or "").strip()
+    if not cleaned:
+        raise ValidationError(f"{label} cannot be empty")
+    if len(cleaned) > 255:
+        raise ValidationError(f"{label} cannot exceed 255 characters")
+    return cleaned
+
+
+async def _assert_unique_document_title(
+    db: AsyncSession,
+    *,
+    project_id: int,
+    parent_id: Optional[int],
+    title: str,
+    is_folder: bool,
+    exclude_id: Optional[int] = None,
+) -> None:
+    """Prevent duplicate active documents or folders in the same project folder."""
+    filters = [
+        Document.project_id == project_id,
+        Document.is_deleted == False,
+        Document.is_folder == is_folder,
+        func.lower(func.trim(Document.title)) == title.strip().lower(),
+    ]
+    if parent_id is None:
+        filters.append(Document.parent_id.is_(None))
+    else:
+        filters.append(Document.parent_id == parent_id)
+    if exclude_id is not None:
+        filters.append(Document.id != exclude_id)
+
+    existing_id = await db.scalar(select(Document.id).where(*filters).limit(1))
+    if existing_id is not None:
+        label = "Folder" if is_folder else "Document"
+        raise BadRequestError(f"{label} already exists.")
 
 
 @router.get("/stats", response_model=DocumentStats)
@@ -153,6 +192,17 @@ async def create_document(
         ):
             raise NotFoundError("Parent folder not found")
 
+    raw_title = title.strip() if (title is not None and title.strip()) else Path(file.filename or "").name
+    doc_title = _clean_document_title(raw_title, label="Document title")
+
+    await _assert_unique_document_title(
+        db,
+        project_id=project_id,
+        parent_id=parent_id,
+        title=doc_title,
+        is_folder=False,
+    )
+
     # =====================================
     # SECURE VALIDATION AND SAVE
     # =====================================
@@ -165,8 +215,6 @@ async def create_document(
     file_path = Path(file_path_str)
 
     file_size = os.path.getsize(file_path)
-
-    doc_title = title or file.filename
 
     obj = Document(
         project_id=project_id,
@@ -222,9 +270,18 @@ async def create_folder(
         ):
             raise NotFoundError("Parent folder not found")
 
+    folder_title = _clean_document_title(title, label="Folder title")
+    await _assert_unique_document_title(
+        db,
+        project_id=project_id,
+        parent_id=parent_id,
+        title=folder_title,
+        is_folder=True,
+    )
+
     obj = Document(
         project_id=project_id,
-        title=title,
+        title=folder_title,
         is_folder=True,
         parent_id=parent_id,
         uploaded_by_user_id=current_user.id,
@@ -383,8 +440,22 @@ async def update_document(
     if obj.status in [DocumentStatus.UNDER_REVIEW, DocumentStatus.APPROVED]:
         raise ValidationError(f"Cannot edit document. Current status is {obj.status}")
 
+    next_title: Optional[str] = None
     if is_real_value(title):
-        obj.title = title
+        next_title = _clean_document_title(title, label="Document title")
+    elif file is not None and title is None:
+        next_title = _clean_document_title(Path(file.filename or "").stem or obj.title, label="Document title")
+
+    if next_title is not None:
+        await _assert_unique_document_title(
+            db,
+            project_id=obj.project_id,
+            parent_id=obj.parent_id,
+            title=next_title,
+            is_folder=bool(obj.is_folder),
+            exclude_id=obj.id,
+        )
+        obj.title = next_title
 
     if is_real_value(document_type):
         obj.document_type = document_type
@@ -395,13 +466,9 @@ async def update_document(
     if is_real_value(version):
         obj.version = version
 
-    # Replace file if uploaded
+    # Replace file if uploaded (validate & save new file before removing old one)
     if file is not None:
-        # Delete old file safely
-        if obj.file_url:
-            _safe_delete_physical_file(obj.file_url)
-
-        # Save new file
+        old_file_url = obj.file_url
         from app.core.validators import validate_and_save_document
         file_path_str = await validate_and_save_document(
             file=file,
@@ -413,9 +480,8 @@ async def update_document(
         obj.file_url = str(file_path)
         obj.file_size = os.path.getsize(file_path)
 
-        # Optional: if title not provided, use uploaded filename
-        if title is None:
-            obj.title = Path(file.filename).stem
+        if old_file_url:
+            _safe_delete_physical_file(old_file_url)
 
     await db.commit()
     await db.refresh(obj)
