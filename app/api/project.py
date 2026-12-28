@@ -355,13 +355,139 @@ def _dsr_load_options():
             m.DSRWorkPlanItem.responsible_person
         ),
         selectinload(m.DailySiteReport.labour_plans),
+        selectinload(m.DailySiteReport.photos),
     )
 
 
-def _serialize_dsr(obj: m.DailySiteReport) -> s.DSROut:
+_DSR_PHOTO_ALLOWED_EXTS = {"jpg", "jpeg", "png", "webp"}
+_DSR_PHOTO_MAX_BYTES = 5 * 1024 * 1024
+_DSR_MAX_PHOTOS_PER_REQUEST = 10
+
+
+def _format_dsr_photo_url(file_url: str, base_url: Optional[str] = None) -> str:
+    raw = str(file_url or "").strip()
+    if not raw:
+        return raw
+    if raw.startswith("http://") or raw.startswith("https://"):
+        if base_url:
+            marker = "/uploads/"
+            idx = raw.find(marker)
+            if idx != -1:
+                return f"{base_url.rstrip('/')}/{raw[idx + 1:].lstrip('/')}"
+        return raw
+    clean_path = raw.replace("\\", "/").lstrip("/")
+    if base_url:
+        return f"{base_url.rstrip('/')}/{clean_path}"
+    return f"/{clean_path}"
+
+
+def _hydrate_dsr_out_photos(
+    dsr_out: s.DSROut, request: Optional[Request] = None
+) -> s.DSROut:
+    base_url = str(request.base_url).rstrip("/") if request is not None else None
+    hydrated: list[str] = []
+    for item in dsr_out.photos or []:
+        raw_url = item.file_url if hasattr(item, "file_url") else str(item)
+        if raw_url:
+            hydrated.append(_format_dsr_photo_url(raw_url, base_url))
+    dsr_out.photos = hydrated
+    return dsr_out
+
+
+def _serialize_dsr(
+    obj: m.DailySiteReport, request: Optional[Request] = None
+) -> s.DSROut:
     from app.services.dpr_service import serialize_dsr_out
 
-    return serialize_dsr_out(obj)
+    return _hydrate_dsr_out_photos(serialize_dsr_out(obj), request=request)
+
+
+async def _collect_and_validate_dsr_photos(
+    photos: Optional[List[UploadFile]], request: Request
+) -> list[tuple[str, bytes]]:
+    candidates: list[UploadFile] = []
+    seen_ids: set[int] = set()
+    for item in photos or []:
+        if hasattr(item, "filename") and getattr(item, "filename", None):
+            if id(item) not in seen_ids:
+                seen_ids.add(id(item))
+                candidates.append(item)
+
+    try:
+        form = await request.form()
+        for key in ("photos", "photos[]"):
+            for item in form.getlist(key):
+                if hasattr(item, "filename") and getattr(item, "filename", None):
+                    # Avoid duplicate when FastAPI already bound the same UploadFile
+                    if id(item) not in seen_ids and not any(
+                        c.filename == item.filename and c.file is item.file
+                        for c in candidates
+                    ):
+                        seen_ids.add(id(item))
+                        candidates.append(item)
+    except Exception:
+        pass
+
+    if len(candidates) > _DSR_MAX_PHOTOS_PER_REQUEST:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Maximum {_DSR_MAX_PHOTOS_PER_REQUEST} photos allowed per DSR",
+        )
+
+    validated: list[tuple[str, bytes]] = []
+    for upload in candidates:
+        if not upload.content_type or not upload.content_type.startswith("image/"):
+            raise HTTPException(
+                status_code=400, detail="Uploaded file is not a valid image"
+            )
+        raw_name = pathlib.Path(upload.filename or "file").name
+        ext = pathlib.Path(raw_name).suffix.lower().replace(".", "")
+        if ext not in _DSR_PHOTO_ALLOWED_EXTS:
+            raise HTTPException(status_code=400, detail="Invalid photo extension")
+
+        content = await upload.read()
+        if len(content) > _DSR_PHOTO_MAX_BYTES:
+            raise HTTPException(status_code=400, detail="Photo file too large")
+
+        try:
+            img = Image.open(io.BytesIO(content))
+            img.verify()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Corrupted image file")
+
+        safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", raw_name)
+        validated.append((safe_name, content))
+
+    return validated
+
+
+async def _save_dsr_photos(
+    db: AsyncSession, dsr_id: int, validated_photos: list[tuple[str, bytes]]
+) -> list[str]:
+    if not validated_photos:
+        return []
+
+    upload_dir = "uploads/dsr"
+    os.makedirs(upload_dir, exist_ok=True)
+    saved_paths: list[str] = []
+
+    def _write_files(items: list[tuple[str, bytes]]) -> None:
+        for file_path, data in items:
+            with open(file_path, "wb") as f:
+                f.write(data)
+
+    disk_items: list[tuple[str, bytes]] = []
+    for safe_name, content in validated_photos:
+        filename = f"{uuid.uuid4()}_{safe_name}"
+        path = os.path.join(upload_dir, filename).replace("\\", "/")
+        disk_items.append((path, content))
+        saved_paths.append(path)
+
+    await run_in_threadpool(_write_files, disk_items)
+    for path in saved_paths:
+        db.add(m.DSRPhoto(dsr_id=dsr_id, file_url=path))
+
+    return saved_paths
 
 
 def _parse_optional_dsr_json(raw: Optional[str], model_cls, field_name: str):
@@ -5086,7 +5212,7 @@ dsr_router = APIRouter(
 async def create_dsr(
     request: Request,
     payload: s.DSRCreate = Depends(),
-    photos: Optional[UploadFile] = File(None),
+    photos: Optional[List[UploadFile]] = File(None),
     current_user: User = Depends(require_permission("dsr.create")),
     db: AsyncSession = Depends(get_db_session),
     redis=Depends(get_request_redis),
@@ -5097,14 +5223,8 @@ async def create_dsr(
 
     project = await _get_scoped_project(db, payload.project_id, current_user, load_relations=False)
 
-    # Validate photo file if provided before processing DSR
-    if photos and photos.filename:
-        if not photos.content_type or not photos.content_type.startswith("image/"):
-            raise HTTPException(status_code=400, detail="Uploaded file is not a valid image")
-        safe_name = pathlib.Path(photos.filename or "file").name
-        ext = pathlib.Path(safe_name).suffix.lower().replace(".", "")
-        if ext not in {"jpg", "jpeg", "png"}:
-            raise HTTPException(status_code=400, detail="Invalid photo extension")
+    # Validate all uploaded photo files before creating the DSR record
+    validated_photos = await _collect_and_validate_dsr_photos(photos, request)
 
     existing = await db.scalar(
         select(m.DailySiteReport).where(
@@ -5237,36 +5357,10 @@ async def create_dsr(
         safety_checklist=parsed_safety,
     )
 
-    # Handle Photos
-    if photos and photos.filename:
-        upload_dir = "uploads/dsr"
-        os.makedirs(upload_dir, exist_ok=True)
-
-        content = await photos.read()
-        if len(content) > 5 * 1024 * 1024:
-            raise HTTPException(status_code=400, detail="Photo file too large")
-
-        try:
-            img = Image.open(io.BytesIO(content))
-            img.verify()
-        except Exception:
-            raise HTTPException(status_code=400, detail="Corrupted image file")
-
-        safe_name = pathlib.Path(photos.filename or "file").name
-        safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", safe_name)
-        ext = pathlib.Path(safe_name).suffix.lower().replace(".", "")
-        filename = f"{uuid.uuid4()}_{safe_name}"
-        path = os.path.join(upload_dir, filename).replace("\\", "/")
-
-        def _save_dsr():
-            with open(path, "wb") as f:
-                f.write(content)
-
-        await run_in_threadpool(_save_dsr)
-        photo = m.DSRPhoto(dsr_id=obj.id, file_url=path)
-        db.add(photo)
-
+    # Handle multiple attached photos
+    saved_photo_paths: list[str] = []
     try:
+        saved_photo_paths = await _save_dsr_photos(db, obj.id, validated_photos)
         await db.flush()
         await db.refresh(obj)
 
@@ -5280,17 +5374,16 @@ async def create_dsr(
         await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     except Exception:
         await db.rollback()
+        for saved_path in saved_photo_paths:
+            try:
+                if os.path.exists(saved_path):
+                    os.remove(saved_path)
+            except OSError:
+                pass
         logger.exception("DSR creation failed")
         raise
 
-    dsr_out = _serialize_dsr(obj)
-
-    base_url = str(request.base_url).rstrip("/")
-    result_photos = await db.execute(
-        select(m.DSRPhoto).where(m.DSRPhoto.dsr_id == obj.id)
-    )
-    dsr_out.photos = [f"{base_url}/{p.file_url}" for p in result_photos.scalars().all()]
-    return dsr_out
+    return _serialize_dsr(obj, request=request)
 
 
 # =========================
@@ -5299,6 +5392,7 @@ async def create_dsr(
 @dsr_router.get("/project/{project_id}", response_model=PaginatedResponse[s.DSROut])
 async def get_project_dsr(
     project_id: int,
+    request: Request,
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     current_user: User = Depends(require_permission("dsr.view")),
@@ -5313,7 +5407,9 @@ async def get_project_dsr(
 
     cached = await cache_get_json(redis, cache_key)
     if cached:
-        return PaginatedResponse[s.DSROut].model_validate(cached)
+        resp = PaginatedResponse[s.DSROut].model_validate(cached)
+        resp.items = [_hydrate_dsr_out_photos(item, request=request) for item in resp.items]
+        return resp
 
     query = (
         select(m.DailySiteReport)
@@ -5347,7 +5443,9 @@ async def get_project_dsr(
     }
 
     await cache_set_json(redis, cache_key, result)
-    return PaginatedResponse[s.DSROut].model_validate(result)
+    resp = PaginatedResponse[s.DSROut].model_validate(result)
+    resp.items = [_hydrate_dsr_out_photos(item, request=request) for item in resp.items]
+    return resp
 
 
 # =========================
@@ -5356,6 +5454,7 @@ async def get_project_dsr(
 @dsr_router.get("/{id}", response_model=s.DSROut)
 async def get_dsr(
     id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("dsr.view")),
     redis=Depends(get_request_redis),
@@ -5367,18 +5466,19 @@ async def get_dsr(
 
     cached = await cache_get_json(redis, cache_key)
     if cached:
-        return s.DSROut.model_validate(cached)
+        return _hydrate_dsr_out_photos(s.DSROut.model_validate(cached), request=request)
 
     obj = await _get_scoped_dsr(db, id, current_user, load_relations=True)
-    dsr_out = _serialize_dsr(obj)
+    cache_out = _serialize_dsr(obj)
 
-    await cache_set_json(redis, cache_key, dsr_out.model_dump(mode="json"))
-    return dsr_out
+    await cache_set_json(redis, cache_key, cache_out.model_dump(mode="json"))
+    return _hydrate_dsr_out_photos(cache_out, request=request)
 
 
 @dsr_router.get("/{id}/full")
 async def get_dsr_full(
     id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(require_permission("dsr.view")),
 ):
@@ -5388,7 +5488,7 @@ async def get_dsr_full(
     obj = await _get_scoped_dsr(db, id, current_user, load_relations=True)
     payload = await build_full_dpr_payload(db, obj.project_id, obj.report_date, dsr_id=obj.id)
     if payload.get("dsr") is not None:
-        payload["dsr"] = _serialize_dsr(payload["dsr"]).model_dump()
+        payload["dsr"] = _serialize_dsr(payload["dsr"], request=request).model_dump()
     return payload
 
 
@@ -5398,6 +5498,7 @@ async def get_dsr_full(
 @dsr_router.put("/{id}", response_model=s.DSROut)
 async def update_dsr(
     id: int,
+    request: Request,
     payload: s.DSRUpdate,
     current_user: User = Depends(require_permission("dsr.edit")),
     db: AsyncSession = Depends(get_db_session),
@@ -5471,7 +5572,7 @@ async def update_dsr(
     await bump_cache_version(redis, "cache_version:dsr")
     await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
 
-    return _serialize_dsr(obj)
+    return _serialize_dsr(obj, request=request)
 
 
 @dsr_router.get("/project/{project_id}/map")
@@ -5613,13 +5714,19 @@ async def delete_dsr(
 @dsr_router.get("/{dsr_id}/photos")
 async def get_dsr_photos(
     dsr_id: int,
+    request: Request,
     current_user: User = Depends(require_permission("dsr.view")),
     db: AsyncSession = Depends(get_db_session),
 ):
     await _get_scoped_dsr(db, dsr_id, current_user)
-    result = await db.execute(select(m.DSRPhoto).where(m.DSRPhoto.dsr_id == dsr_id))
+    result = await db.execute(
+        select(m.DSRPhoto)
+        .where(m.DSRPhoto.dsr_id == dsr_id)
+        .order_by(m.DSRPhoto.id.asc())
+    )
     rows = result.scalars().all()
-    return [{"id": p.id, "url": p.file_url} for p in rows]
+    base_url = str(request.base_url).rstrip("/")
+    return [{"id": p.id, "url": _format_dsr_photo_url(p.file_url, base_url)} for p in rows]
 
 
 @dsr_router.delete("/photo/{photo_id}")
@@ -5627,6 +5734,7 @@ async def delete_dsr_photo(
     photo_id: int,
     current_user: User = Depends(require_permission("dsr.delete")),
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_request_redis),
 ):
     obj = await db.get(m.DSRPhoto, photo_id)
     if not obj:
@@ -5636,6 +5744,8 @@ async def delete_dsr_photo(
     try:
         await db.delete(obj)
         await db.flush()
+        await bump_cache_version(redis, "cache_version:dsr")
+        await bump_cache_version(redis, DASHBOARD_VERSION_KEY)
     except Exception:
         await db.rollback()
         raise
