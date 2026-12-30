@@ -1,8 +1,38 @@
 from decimal import Decimal
+import re
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from datetime import date
 from typing import Optional
+
+
+_UPI_ID_RE = re.compile(r"^[A-Za-z0-9.\-_]+@[A-Za-z0-9.\-]+$")
+_CHEQUE_NO_RE = re.compile(r"^[A-Za-z0-9/\-]+$")
+
+
+def _normalize_optional_detail(value: object) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _validate_optional_upi_id(value: object) -> Optional[str]:
+    text = _normalize_optional_detail(value)
+    if text is None:
+        return None
+    if len(text) > 150 or not _UPI_ID_RE.match(text):
+        raise ValueError("Invalid UPI ID format (expected e.g. name@bank)")
+    return text
+
+
+def _validate_optional_cheque_number(value: object) -> Optional[str]:
+    text = _normalize_optional_detail(value)
+    if text is None:
+        return None
+    if len(text) < 3 or len(text) > 100 or not _CHEQUE_NO_RE.match(text):
+        raise ValueError("Cheque number must be 3-100 alphanumeric, '/', or '-' characters")
+    return text
 
 
 class ExpenseBase(BaseModel):
@@ -12,10 +42,33 @@ class ExpenseBase(BaseModel):
     amount: Decimal
     expense_date: date
     payment_mode: str
+    upi_id: Optional[str] = None
+    cheque_number: Optional[str] = None
+    bank_name: Optional[str] = None
+    account_details: Optional[str] = None
 
 
 class ExpenseCreate(ExpenseBase):
     boq_item_id: Optional[int] = None
+    upi_id: Optional[str] = Field(None, max_length=150)
+    cheque_number: Optional[str] = Field(None, max_length=100)
+    bank_name: Optional[str] = Field(None, max_length=150)
+    account_details: Optional[str] = Field(None, max_length=255)
+
+    @field_validator("upi_id", mode="before")
+    @classmethod
+    def validate_upi_id(cls, v: object) -> Optional[str]:
+        return _validate_optional_upi_id(v)
+
+    @field_validator("cheque_number", mode="before")
+    @classmethod
+    def validate_cheque_number(cls, v: object) -> Optional[str]:
+        return _validate_optional_cheque_number(v)
+
+    @field_validator("bank_name", "account_details", mode="before")
+    @classmethod
+    def normalize_bank_fields(cls, v: object) -> Optional[str]:
+        return _normalize_optional_detail(v)
 
     @field_validator('boq_item_id', mode='before')
     @classmethod
@@ -48,6 +101,25 @@ class ExpenseUpdate(BaseModel):
     expense_date: Optional[date] = None
     payment_mode: Optional[str] = None
     boq_item_id: Optional[int] = None
+    upi_id: Optional[str] = Field(None, max_length=150)
+    cheque_number: Optional[str] = Field(None, max_length=100)
+    bank_name: Optional[str] = Field(None, max_length=150)
+    account_details: Optional[str] = Field(None, max_length=255)
+
+    @field_validator("upi_id", mode="before")
+    @classmethod
+    def validate_update_upi_id(cls, v: object) -> Optional[str]:
+        return _validate_optional_upi_id(v)
+
+    @field_validator("cheque_number", mode="before")
+    @classmethod
+    def validate_update_cheque_number(cls, v: object) -> Optional[str]:
+        return _validate_optional_cheque_number(v)
+
+    @field_validator("bank_name", "account_details", mode="before")
+    @classmethod
+    def normalize_update_bank_fields(cls, v: object) -> Optional[str]:
+        return _normalize_optional_detail(v)
 
     @field_validator('boq_item_id', mode='before')
     @classmethod

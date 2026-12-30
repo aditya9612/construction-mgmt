@@ -29,6 +29,14 @@ from app.core.validators import (
 # =====================================================
 
 
+def _normalize_equipment_condition(value: object) -> object:
+    if isinstance(value, str):
+        cleaned = value.strip().upper()
+        if cleaned:
+            return cleaned
+    return value
+
+
 class EquipmentCreate(BaseSchema):
 
     project_id: Optional[int] = Field(
@@ -76,6 +84,11 @@ class EquipmentCreate(BaseSchema):
     @classmethod
     def validate_operator(cls, v):
         return validate_operator_name(v)
+
+    @field_validator("condition", mode="before")
+    @classmethod
+    def normalize_condition(cls, v):
+        return _normalize_equipment_condition(v)
 
     @field_validator("maintenance_date")
     @classmethod
@@ -146,6 +159,15 @@ class EquipmentUpdate(BaseSchema):
             return v
 
         return validate_operator_name(v)
+
+    @field_validator("condition", mode="before")
+    @classmethod
+    def normalize_condition(cls, v):
+        if v is None:
+            return v
+        if isinstance(v, str) and not v.strip():
+            return None
+        return _normalize_equipment_condition(v)
 
     @field_validator("maintenance_date")
     @classmethod
@@ -922,6 +944,7 @@ class EquipmentPurchaseUpdate(BaseSchema):
     quantity: Optional[Union[int, Decimal]] = Field(
         None,
         gt=0,
+        le=2_147_483_647,
         examples=[1],
         json_schema_extra={"example": 1},
         description="Number of units purchased",
@@ -946,11 +969,13 @@ class EquipmentPurchaseUpdate(BaseSchema):
     project_id: Optional[int] = Field(
         None,
         gt=0,
+        le=2_147_483_647,
     )
 
     boq_item_id: Optional[int] = Field(
         None,
         gt=0,
+        le=2_147_483_647,
     )
 
     @field_validator("vendor_name")
@@ -960,7 +985,10 @@ class EquipmentPurchaseUpdate(BaseSchema):
         if v is None:
             return v
 
-        return " ".join(v.strip().split())
+        cleaned = " ".join(v.strip().split())
+        if len(cleaned) < 2:
+            raise ValueError("Vendor name must be at least 2 characters.")
+        return cleaned
 
     @field_validator("invoice_number")
     @classmethod
@@ -969,7 +997,19 @@ class EquipmentPurchaseUpdate(BaseSchema):
         if v is None:
             return v
 
-        return v.strip()
+        cleaned = v.strip()
+        if len(cleaned) < 2:
+            raise ValueError("Invoice number must be at least 2 characters.")
+        return cleaned
+
+    @field_validator("warranty_end_date")
+    @classmethod
+    def validate_warranty(cls, v):
+
+        if v and v.year < 2000:
+            raise ValueError("Invalid warranty date.")
+
+        return v
 
     @field_validator("notes")
     @classmethod

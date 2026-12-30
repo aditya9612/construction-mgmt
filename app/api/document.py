@@ -72,6 +72,28 @@ def _clean_document_title(raw_title: Optional[str], *, label: str = "Document ti
     return cleaned
 
 
+def _resolve_uploader_name(
+    full_name: Optional[str], email: Optional[str] = None
+) -> Optional[str]:
+    cleaned_name = (full_name or "").strip()
+    if cleaned_name:
+        return cleaned_name
+    cleaned_email = (email or "").strip()
+    return cleaned_email or None
+
+
+def _serialize_document_out(
+    doc: Document,
+    *,
+    project_name: Optional[str],
+    uploaded_by_name: Optional[str],
+) -> DocumentOut:
+    out = DocumentOut.model_validate(doc)
+    out.project_name = project_name
+    out.uploaded_by_name = uploaded_by_name
+    return out
+
+
 async def _assert_unique_document_title(
     db: AsyncSession,
     *,
@@ -235,10 +257,11 @@ async def create_document(
 
     await bump_cache_version(redis, VERSION_KEY)
 
-    out = DocumentOut.model_validate(obj)
-    out.project_name = project.project_name
-
-    return out
+    return _serialize_document_out(
+        obj,
+        project_name=project.project_name,
+        uploaded_by_name=_resolve_uploader_name(current_user.full_name, current_user.email),
+    )
 
 
 @router.post("/folders", response_model=DocumentOut)
@@ -294,10 +317,11 @@ async def create_folder(
 
     await bump_cache_version(redis, VERSION_KEY)
 
-    out = DocumentOut.model_validate(obj)
-    out.project_name = project.project_name
-
-    return out
+    return _serialize_document_out(
+        obj,
+        project_name=project.project_name,
+        uploaded_by_name=_resolve_uploader_name(current_user.full_name, current_user.email),
+    )
 
 
 @router.get("", response_model=PaginatedResponse[DocumentOut])
@@ -316,15 +340,17 @@ async def list_documents(
 
     version = await get_cache_version(redis, VERSION_KEY)
     cid = "global" if is_sa else str(current_user.company_id)
-    cache_key = f"cache:documents:list:{cid}:{version}:{limit}:{offset}:{search}:{document_type}:{project_id}:{parent_id}"
+    cache_key = f"cache:documents:list:v2:{cid}:{version}:{limit}:{offset}:{search}:{document_type}:{project_id}:{parent_id}"
     cached = await cache_get_json(redis, cache_key)
     if cached is not None:
         return PaginatedResponse[DocumentOut].model_validate(cached)
 
-    # Join with Project to get project_name and filter by company_id
+    # Join with Project to get project_name and filter by company_id;
+    # outerjoin User so historical documents with deleted/null uploader still load.
     query = (
-        select(Document, Project.project_name)
+        select(Document, Project.project_name, User.full_name, User.email)
         .join(Project, Document.project_id == Project.id)
+        .outerjoin(User, Document.uploaded_by_user_id == User.id)
         .where(Document.is_deleted == False)
     )
     count_query = (
@@ -361,9 +387,12 @@ async def list_documents(
     result = await db.execute(query)
 
     items = []
-    for doc, proj_name in result.all():
-        out = DocumentOut.model_validate(doc)
-        out.project_name = proj_name
+    for doc, proj_name, uploader_name, uploader_email in result.all():
+        out = _serialize_document_out(
+            doc,
+            project_name=proj_name,
+            uploaded_by_name=_resolve_uploader_name(uploader_name, uploader_email),
+        )
         items.append(out.model_dump())
 
     meta = PaginationMeta(total=int(total or 0), limit=limit, offset=offset)
@@ -383,14 +412,15 @@ async def get_document(
 
     version = await get_cache_version(redis, VERSION_KEY)
     cid = "global" if is_sa else str(current_user.company_id)
-    cache_key = f"cache:documents:get:{cid}:{version}:{document_id}"
+    cache_key = f"cache:documents:get:v2:{cid}:{version}:{document_id}"
     cached = await cache_get_json(redis, cache_key)
     if cached is not None:
         return DocumentOut.model_validate(cached)
 
     query = (
-        select(Document, Project.project_name)
+        select(Document, Project.project_name, User.full_name, User.email)
         .join(Project, Document.project_id == Project.id)
+        .outerjoin(User, Document.uploaded_by_user_id == User.id)
         .where(Document.id == document_id, Document.is_deleted == False)
     )
     if not is_sa:
@@ -401,9 +431,12 @@ async def get_document(
     if row is None:
         raise NotFoundError("Document not found")
 
-    doc, proj_name = row
-    out = DocumentOut.model_validate(doc)
-    out.project_name = proj_name
+    doc, proj_name, uploader_name, uploader_email = row
+    out = _serialize_document_out(
+        doc,
+        project_name=proj_name,
+        uploaded_by_name=_resolve_uploader_name(uploader_name, uploader_email),
+    )
     await cache_set_json(redis, cache_key, out.model_dump())
     return out
 
@@ -424,8 +457,9 @@ async def update_document(
     is_sa = getattr(current_user, "is_super_admin", False) is True
 
     query = (
-        select(Document, Project.project_name)
+        select(Document, Project.project_name, User.full_name, User.email)
         .join(Project, Document.project_id == Project.id)
+        .outerjoin(User, Document.uploaded_by_user_id == User.id)
         .where(Document.id == document_id, Document.is_deleted == False)
     )
     if not is_sa:
@@ -435,7 +469,7 @@ async def update_document(
     if not row:
         raise NotFoundError("Document not found")
 
-    obj, proj_name = row
+    obj, proj_name, uploader_name, uploader_email = row
 
     if obj.status in [DocumentStatus.UNDER_REVIEW, DocumentStatus.APPROVED]:
         raise ValidationError(f"Cannot edit document. Current status is {obj.status}")
@@ -488,10 +522,11 @@ async def update_document(
 
     await bump_cache_version(redis, VERSION_KEY)
 
-    out = DocumentOut.model_validate(obj)
-    out.project_name = proj_name
-
-    return out
+    return _serialize_document_out(
+        obj,
+        project_name=proj_name,
+        uploaded_by_name=_resolve_uploader_name(uploader_name, uploader_email),
+    )
 
 
 @router.delete("/{document_id}", status_code=200)

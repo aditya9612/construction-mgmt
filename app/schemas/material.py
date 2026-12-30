@@ -1,4 +1,4 @@
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional
 from datetime import datetime
 from app.core.validators import normalize_and_validate_gst
@@ -12,7 +12,12 @@ from pydantic import (
     ConfigDict,
     Field,
     field_validator,
+    model_validator,
 )
+
+_INT32_MAX = 2_147_483_647
+_DECIMAL_18_2_MAX = Decimal("9999999999999999.99")
+_DECIMAL_18_3_MAX = Decimal("999999999999999.999")
 
 from app.core.enums import (
     TransactionType,
@@ -44,23 +49,27 @@ class MessageResponse(BaseSchema):
 # ================= MATERIAL =================
 class MaterialCreate(BaseSchema):
 
-    project_id: int = Field(..., gt=0)
+    project_id: int = Field(..., gt=0, le=_INT32_MAX)
 
     material_master_id: int = Field(
         ...,
         gt=0,
+        le=_INT32_MAX,
     )
 
     supplier_id: int = Field(
         ...,
         gt=0,
+        le=_INT32_MAX,
     )
 
     purchase_rate: Decimal = Field(
         ...,
         gt=0,
+        le=_DECIMAL_18_2_MAX,
         max_digits=18,
         decimal_places=2,
+        allow_inf_nan=False,
     )
 
     rate_type: RateType
@@ -68,22 +77,28 @@ class MaterialCreate(BaseSchema):
     quantity_purchased: Decimal = Field(
         default=Decimal("0"),
         ge=0,
+        le=_DECIMAL_18_3_MAX,
         max_digits=18,
         decimal_places=3,
+        allow_inf_nan=False,
     )
 
     payment_given: Decimal = Field(
         default=Decimal("0"),
         ge=0,
+        le=_DECIMAL_18_2_MAX,
         max_digits=18,
         decimal_places=2,
+        allow_inf_nan=False,
     )
 
     minimum_stock_level: Decimal = Field(
         default=Decimal("0"),
         ge=0,
+        le=_DECIMAL_18_3_MAX,
         max_digits=18,
         decimal_places=3,
+        allow_inf_nan=False,
     )
 
     @field_validator(
@@ -98,31 +113,48 @@ class MaterialCreate(BaseSchema):
             info.field_name,
         )
 
+    @model_validator(mode="after")
+    def validate_total_amount_limit(self):
+        total = (self.quantity_purchased * self.purchase_rate).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        if total > _DECIMAL_18_2_MAX:
+            raise ValueError(
+                "quantity_purchased * purchase_rate exceeds maximum allowed total_amount (9999999999999999.99)"
+            )
+        return self
+
 
 class MaterialUpdate(BaseSchema):
 
     material_master_id: Optional[int] = Field(
         None,
         gt=0,
+        le=_INT32_MAX,
     )
 
     supplier_id: Optional[int] = Field(
         None,
         gt=0,
+        le=_INT32_MAX,
     )
 
     purchase_rate: Optional[Decimal] = Field(
         None,
         gt=0,
+        le=_DECIMAL_18_2_MAX,
         max_digits=18,
         decimal_places=2,
+        allow_inf_nan=False,
     )
 
     minimum_stock_level: Optional[Decimal] = Field(
         None,
         ge=0,
+        le=_DECIMAL_18_3_MAX,
         max_digits=18,
         decimal_places=3,
+        allow_inf_nan=False,
     )
 
     rate_type: Optional[RateType] = None
@@ -220,27 +252,34 @@ class PurchaseMaterial(BaseSchema):
     quantity: Decimal = Field(
         ...,
         gt=0,
+        le=_DECIMAL_18_3_MAX,
         max_digits=18,
         decimal_places=3,
+        allow_inf_nan=False,
     )
 
     rate: Decimal = Field(
         ...,
         gt=0,
+        le=_DECIMAL_18_2_MAX,
         max_digits=18,
         decimal_places=2,
+        allow_inf_nan=False,
     )
 
     amount_paid: Decimal = Field(
         ...,
         ge=0,
+        le=_DECIMAL_18_2_MAX,
         max_digits=18,
         decimal_places=2,
+        allow_inf_nan=False,
     )
 
     project_id: int = Field(
         ...,
         gt=0,
+        le=_INT32_MAX,
     )
 
     issue_type: Optional[IssueType] = None
@@ -248,6 +287,7 @@ class PurchaseMaterial(BaseSchema):
     boq_item_id: Optional[int] = Field(
         None,
         gt=0,
+        le=_INT32_MAX,
     )
 
     @field_validator("quantity")
@@ -266,6 +306,17 @@ class PurchaseMaterial(BaseSchema):
 
         return v
 
+    @model_validator(mode="after")
+    def validate_purchase_total_limit(self):
+        total = (self.quantity * self.rate).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        if total > _DECIMAL_18_2_MAX:
+            raise ValueError(
+                "quantity * rate exceeds maximum allowed total_amount (9999999999999999.99)"
+            )
+        return self
+
 
 # ================= USAGE =================
 class UsageMaterial(BaseSchema):
@@ -273,18 +324,21 @@ class UsageMaterial(BaseSchema):
     quantity: Decimal = Field(
         ...,
         gt=0,
+        le=_DECIMAL_18_3_MAX,
         max_digits=18,
         decimal_places=3,
+        allow_inf_nan=False,
     )
 
     project_id: int = Field(
         ...,
         gt=0,
+        le=_INT32_MAX,
     )
-    task_id: Optional[int] = None
+    task_id: Optional[int] = Field(None, gt=0, le=_INT32_MAX)
 
     issue_type: Optional[IssueType] = None
-    boq_item_id: Optional[int] = None
+    boq_item_id: Optional[int] = Field(None, gt=0, le=_INT32_MAX)
 
     @field_validator("quantity")
     def positive(cls, v):
@@ -301,8 +355,10 @@ class MaterialUsageReverse(BaseSchema):
     quantity: Decimal = Field(
         ...,
         gt=0,
+        le=_DECIMAL_18_3_MAX,
         max_digits=18,
         decimal_places=3,
+        allow_inf_nan=False,
         description="The amount of material usage to reverse. Must be > 0."
     )
     reason: str = Field(
@@ -621,13 +677,16 @@ class InventoryAdjustRequest(BaseSchema):
     material_id: int = Field(
         ...,
         gt=0,
+        le=_INT32_MAX,
     )
 
     new_stock: Decimal = Field(
         ...,
         ge=0,
+        le=_DECIMAL_18_3_MAX,
         max_digits=18,
         decimal_places=3,
+        allow_inf_nan=False,
     )
 
     reason: str = Field(

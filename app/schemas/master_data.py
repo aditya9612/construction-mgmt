@@ -229,6 +229,10 @@ class ActivityTypeOut(MasterDataBase):
     model_config = ConfigDict(from_attributes=True)
 
 
+_INT32_MAX = 2_147_483_647
+_DECIMAL_18_2_MAX = Decimal("9999999999999999.99")
+
+
 # =====================================================
 
 # MATERIAL MASTER
@@ -238,7 +242,7 @@ class ActivityTypeOut(MasterDataBase):
 
 class MaterialMasterCreate(MasterDataBase):
 
-    unit_id: int
+    unit_id: int = Field(..., gt=0, le=_INT32_MAX)
 
     brand: Optional[str] = None
 
@@ -246,9 +250,16 @@ class MaterialMasterCreate(MasterDataBase):
 
     hsn_code: Optional[str] = None
 
-    default_rate: Optional[Decimal] = None
+    default_rate: Optional[Decimal] = Field(
+        None,
+        ge=0,
+        le=_DECIMAL_18_2_MAX,
+        max_digits=18,
+        decimal_places=2,
+        allow_inf_nan=False,
+    )
 
-    minimum_stock_level: Optional[int] = 0
+    minimum_stock_level: Optional[int] = Field(0, ge=0, le=_INT32_MAX)
 
     is_active: bool = True
 
@@ -257,7 +268,7 @@ class MaterialMasterUpdate(BaseModel):
 
     name: Optional[str] = None
 
-    unit_id: Optional[int] = None
+    unit_id: Optional[int] = Field(None, gt=0, le=_INT32_MAX)
 
     category: Optional[str] = None
 
@@ -267,9 +278,16 @@ class MaterialMasterUpdate(BaseModel):
 
     hsn_code: Optional[str] = None
 
-    default_rate: Optional[Decimal] = None
+    default_rate: Optional[Decimal] = Field(
+        None,
+        ge=0,
+        le=_DECIMAL_18_2_MAX,
+        max_digits=18,
+        decimal_places=2,
+        allow_inf_nan=False,
+    )
 
-    minimum_stock_level: Optional[int] = None
+    minimum_stock_level: Optional[int] = Field(None, ge=0, le=_INT32_MAX)
 
     is_active: Optional[bool] = None
 
@@ -312,14 +330,21 @@ class MaterialMasterOut(MasterDataBase):
 class MaterialMasterBulkItem(BaseModel):
 
     name: str
-    unit_id: Optional[int] = Field(None, gt=0)
+    unit_id: Optional[int] = Field(None, gt=0, le=_INT32_MAX)
     unit_name: Optional[str] = None
     category: Optional[str] = None
     brand: Optional[str] = None
     specification: Optional[str] = None
     hsn_code: Optional[str] = None
-    default_rate: Optional[Decimal] = Field(None, ge=0)
-    minimum_stock_level: Optional[int] = Field(0, ge=0)
+    default_rate: Optional[Decimal] = Field(
+        None,
+        ge=0,
+        le=_DECIMAL_18_2_MAX,
+        max_digits=18,
+        decimal_places=2,
+        allow_inf_nan=False,
+    )
+    minimum_stock_level: Optional[int] = Field(0, ge=0, le=_INT32_MAX)
     is_active: bool = True
 
     @field_validator("name")

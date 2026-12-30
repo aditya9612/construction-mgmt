@@ -6639,9 +6639,15 @@ async def update_material(
         if rate_changed:
             qty = obj.quantity_purchased or Decimal("0")
             rate = obj.purchase_rate or Decimal("0")
-            obj.total_amount = (qty * rate).quantize(
+            computed_total = (qty * rate).quantize(
                 Decimal("0.01"), rounding=ROUND_HALF_UP
             )
+            if computed_total > Decimal("9999999999999999.99"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="quantity_purchased * purchase_rate exceeds maximum allowed total_amount (9999999999999999.99)",
+                )
+            obj.total_amount = computed_total
 
         update_material_fields(obj)
 

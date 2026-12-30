@@ -1193,11 +1193,16 @@ async def allocate_equipment(
 
         # ================= DAMAGED CHECK =================
 
-        if obj.condition == EquipmentCondition.DAMAGED:
+        cond_val = obj.condition.value if hasattr(obj.condition, "value") else str(obj.condition or "")
+        stat_val = obj.status.value if hasattr(obj.status, "value") else str(obj.status or "")
+        if (
+            cond_val.strip().upper() == EquipmentCondition.DAMAGED.value
+            or stat_val.strip().upper() == EquipmentStatus.DAMAGED.value
+        ):
             failed.append(
                 {
                     "equipment_id": equipment_id,
-                    "reason": "Damaged equipment",
+                    "reason": "Damaged equipment cannot be allocated to a project",
                 }
             )
             continue
@@ -1348,6 +1353,19 @@ async def allocate_equipment(
         )
 
         allocated_ids.append(obj.id)
+
+    if not allocated_ids and failed:
+        await db.rollback()
+        unique_reasons = list(dict.fromkeys(item["reason"] for item in failed))
+        error_status = (
+            status.HTTP_404_NOT_FOUND
+            if unique_reasons == ["Equipment not found"]
+            else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(
+            status_code=error_status,
+            detail="; ".join(unique_reasons),
+        )
 
     await db.commit()
 
@@ -1622,10 +1640,11 @@ async def create_equipment(
     await db.flush()
 
     # Auto set status based on project/rental/condition
-    await recalculate_equipment_status(
-        db,
-        obj,
-    )
+    with db.no_autoflush:
+        await recalculate_equipment_status(
+            db,
+            obj,
+        )
 
     await create_audit_log(
         db=db,
@@ -5258,9 +5277,15 @@ async def update_purchase(
     # ================= RECALCULATE TOTAL =================
 
     if purchase.quantity is not None and purchase.unit_price is not None:
-        purchase.total_amount = (
+        computed_total = (
             Decimal(str(purchase.quantity)) * Decimal(str(purchase.unit_price))
         ).quantize(Decimal("0.01"))
+        if computed_total > Decimal("999999999999.99"):
+            raise HTTPException(
+                status_code=422,
+                detail="quantity * unit_price exceeds maximum allowed total_amount (999999999999.99)",
+            )
+        purchase.total_amount = computed_total
 
     new_total_amount = purchase.total_amount or Decimal("0")
     new_boq_item_id = purchase.boq_item_id
@@ -5896,12 +5921,13 @@ async def update_equipment(
     for field, value in update_data.items():
         setattr(obj, field, value)
 
-    await recalculate_equipment_status(
-        db,
-        obj,
-    )
+    with db.no_autoflush:
+        await recalculate_equipment_status(
+            db,
+            obj,
+        )
 
-    if hasattr(obj, "updated_at"):
+    if "updated_at" in type(obj).__table__.c:
         obj.updated_at = datetime.utcnow()
 
     await db.flush()

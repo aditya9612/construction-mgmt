@@ -48,6 +48,10 @@ class Expense(Base, TimestampMixin):
 
     expense_date: Mapped[str] = mapped_column(Date, nullable=False, index=True)
     payment_mode: Mapped[str] = mapped_column(String(50), nullable=False)
+    upi_id: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
+    cheque_number: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    bank_name: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
+    account_details: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
 
     source_type: Mapped[Optional[str]] = mapped_column(
         String(50),

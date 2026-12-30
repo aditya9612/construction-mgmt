@@ -41,6 +41,7 @@ class DocumentOut(BaseSchema):
     is_folder: bool
     parent_id: Optional[int]
     uploaded_by_user_id: Optional[int]
+    uploaded_by_name: Optional[str] = None
     uploaded_at: datetime
     remarks: Optional[str]
 

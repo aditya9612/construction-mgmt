@@ -58,6 +58,40 @@ EXPENSE_WRITE_ROLES = [
 router = APIRouter(prefix="/expenses", tags=["expenses"])
 
 
+_EXPENSE_DETAIL_FIELDS = ("upi_id", "cheque_number", "bank_name", "account_details")
+_ALLOWED_FIELDS_BY_MODE = {
+    "cash": set(),
+    "upi": {"upi_id"},
+    "cheque": {"cheque_number", "bank_name"},
+    "check": {"cheque_number", "bank_name"},
+    "bank_transfer": {"bank_name", "account_details"},
+    "banktransfer": {"bank_name", "account_details"},
+    "bank": {"bank_name", "account_details"},
+    "neft": {"bank_name", "account_details"},
+    "rtgs": {"bank_name", "account_details"},
+    "imps": {"bank_name", "account_details"},
+}
+
+
+def _normalize_payment_mode_key(mode: Optional[str]) -> str:
+    return (mode or "").strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def _apply_mode_specific_expense_details(
+    target: dict | Expense, payment_mode: Optional[str]
+) -> None:
+    mode_key = _normalize_payment_mode_key(payment_mode)
+    if mode_key not in _ALLOWED_FIELDS_BY_MODE:
+        return
+    allowed = _ALLOWED_FIELDS_BY_MODE[mode_key]
+    for field in _EXPENSE_DETAIL_FIELDS:
+        if field not in allowed:
+            if isinstance(target, dict):
+                target[field] = None
+            else:
+                setattr(target, field, None)
+
+
 async def _resolve_expense_accounts(
     db: AsyncSession, company_id: Optional[int]
 ) -> tuple[Account, Account]:
@@ -107,6 +141,7 @@ async def create_expense(
         raise NotFoundError("Project not found")
 
     data = payload.model_dump()
+    _apply_mode_specific_expense_details(data, data.get("payment_mode"))
 
     if data.get("boq_item_id"):
         boq_item = await db.get(BOQ, data["boq_item_id"])
@@ -365,6 +400,7 @@ async def update_expense(
     # Update metadata
     for k, v in payload.model_dump(exclude_unset=True).items():
         setattr(obj, k, v)
+    _apply_mode_specific_expense_details(obj, obj.payment_mode)
 
     new_boq_id = obj.boq_item_id
 
@@ -974,10 +1010,42 @@ async def export_expenses(
 
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["Expense No", "Date", "Category", "Project", "Vendor", "Amount", "GST", "Payment Mode", "Status"])
+    writer.writerow(
+        [
+            "Expense No",
+            "Date",
+            "Category",
+            "Project",
+            "Vendor",
+            "Amount",
+            "GST",
+            "Payment Mode",
+            "Status",
+            "UPI ID",
+            "Cheque Number",
+            "Bank Name",
+            "Account Details",
+        ]
+    )
     for row in expenses:
         exp, pname = row[0], row[1]
-        writer.writerow([exp.id, exp.expense_date, exp.category, pname, "", exp.amount, "", exp.payment_mode, "Approved"])
+        writer.writerow(
+            [
+                exp.id,
+                exp.expense_date,
+                exp.category,
+                pname,
+                "",
+                exp.amount,
+                "",
+                exp.payment_mode,
+                "Approved",
+                exp.upi_id or "",
+                exp.cheque_number or "",
+                exp.bank_name or "",
+                exp.account_details or "",
+            ]
+        )
     output.seek(0)
     return StreamingResponse(output, media_type="text/csv", headers={"Content-Disposition": "attachment; filename=expenses.csv"})
 
